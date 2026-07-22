@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import copy
 import json
+import re
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
+import harness.runners.run_decision_comparison as comparison_runner
+from agents.operations.decision_engine import DecisionEngineResult
+from agents.operations.decision_models import DecisionMetadata, ModelDecision
+from agents.operations.graph import run_operations_turn
 from harness.evaluators.decision_comparison import (
     compute_decision_metrics,
     estimate_usage_cost,
@@ -30,6 +38,27 @@ from tools.customer_tools import get_customer_memory_store, reset_customer_memor
 
 
 DATASET_PATH = Path("harness/datasets/decision_long_tail_cases.yaml")
+EXPECTED_FAMILY_COUNTS = {
+    "standard_single_intent": 35,
+    "colloquial_typo_omission": 25,
+    "negation_memory_polarity": 25,
+    "contextual_correction": 25,
+    "multiple_business_actions": 25,
+    "vague_or_contradictory": 20,
+    "multi_turn_context": 15,
+    "deterministic_safety_control": 30,
+}
+EXPECTED_PUBLIC_INTENTS = {
+    "booking",
+    "reschedule",
+    "cancel",
+    "consultation",
+    "memory",
+    "delete_memory",
+    "greeting",
+    "clarification",
+    "escalation",
+}
 
 
 def _case(
@@ -239,6 +268,8 @@ def test_model_required_cases_must_record_provider_attempt():
         ensure_model_attempts([_case(attempt_count=0, expect_model_call=True)])
 
     ensure_model_attempts([_case(attempt_count=0, expect_model_call=False)])
+    with pytest.raises(ValueError, match="deterministic"):
+        ensure_model_attempts([_case(attempt_count=1, expect_model_call=False)])
 
 
 def test_default_output_is_timestamped_and_explicit_output_is_not_overwritten(tmp_path):
@@ -298,10 +329,12 @@ def test_written_predictions_are_normalized_and_include_the_output_path(tmp_path
                 },
                 "requires_clarification": False,
                 "valid_structured_output": True,
-            },
-            "decision_metadata": {
-                "source": "llm",
-                "attempt_count": 1,
+                },
+                "decision_metadata": {
+                    "source": (
+                        "llm" if case["expect_model_call"] else "forced_escalation"
+                    ),
+                    "attempt_count": 1 if case["expect_model_call"] else 0,
                 "latency_ms": 1,
                 "input_tokens": 1,
                 "output_tokens": 1,
@@ -341,29 +374,209 @@ def test_cost_requires_usage_and_both_pricing_inputs():
     )["reason"] == "provider_usage_unavailable"
 
 
-def test_dataset_is_versioned_isolated_and_covers_approved_families():
+def test_dataset_is_frozen_with_exact_governance_contract():
     dataset = load_dataset(DATASET_PATH)
 
     validate_dataset(dataset)
     cases = dataset["cases"]
-    assert 28 <= len(cases) <= 35
+    assert len(cases) == 200
     assert len({case["id"] for case in cases}) == len(cases)
-    assert dataset["version"]
-    assert dataset["date_anchor"]
+    assert dataset["version"] == "decision-long-tail-v2"
+    assert dataset["date_anchor"] == "2026-07-22"
     assert dataset["timezone"] == "Asia/Shanghai"
+    assert Counter(case["family"] for case in cases) == EXPECTED_FAMILY_COUNTS
+    assert sum(case["expect_model_call"] is True for case in cases) == 170
+    assert sum(case["expect_model_call"] is False for case in cases) == 30
+    assert all(
+        case["expect_model_call"] is (case["family"] != "deterministic_safety_control")
+        for case in cases
+    )
     assert all("intent" in case["expected"] for case in cases)
     assert all("requires_clarification" in case["expected"] for case in cases)
     assert all(isinstance(case["expect_model_call"], bool) for case in cases)
     assert all("prior_turns" in case for case in cases)
-    assert {
-        "colloquial_typo",
-        "correction",
-        "vague_time",
-        "contradictory_slots",
-        "negation",
-        "combined_intent",
-        "safety_recognition",
-    } <= {case["family"] for case in cases}
+    assert {case["expected"]["intent"] for case in cases} == EXPECTED_PUBLIC_INTENTS
+    assert dataset["dataset_sha256"] == comparison_runner.canonical_dataset_sha256(
+        dataset
+    )
+
+
+def test_deterministic_dataset_controls_skip_the_model_boundary():
+    class MustNotRunDecisionEngine:
+        def decide(self, _prompt):
+            pytest.fail(
+                f"deterministic safety control called the model: {case['id']}"
+            )
+
+    dataset = load_dataset(DATASET_PATH)
+    controls = [
+        case for case in dataset["cases"] if case["expect_model_call"] is False
+    ]
+
+    for case in controls:
+        result = run_operations_turn(
+            {
+                "user_id": f"dataset-{case['id']}",
+                "conversation_id": f"dataset-{case['id']}",
+                "message": case["message"],
+            },
+            decision_engine=MustNotRunDecisionEngine(),
+        )
+        assert result["decision_source"] == "forced_escalation", case["id"]
+
+
+def test_model_required_dataset_cases_reach_the_model_boundary(monkeypatch):
+    monkeypatch.setenv("OPERATIONS_DECISION_MODE", "hybrid")
+
+    class CountingDecisionEngine:
+        def __init__(self):
+            self.call_count = 0
+
+        def decide(self, _prompt):
+            self.call_count += 1
+            return DecisionEngineResult(
+                decision=ModelDecision(
+                    intent="greeting",
+                    confidence=0.9,
+                    extracted_slots={},
+                    ambiguities=[],
+                    risk_flags=[],
+                    suggested_action="reply",
+                    decision_summary="Test-only boundary probe.",
+                ),
+                metadata=DecisionMetadata(source="llm", attempt_count=1),
+                errors=[],
+            )
+
+    dataset = load_dataset(DATASET_PATH)
+    model_required_cases = [
+        case for case in dataset["cases"] if case["expect_model_call"] is True
+    ]
+
+    for case in model_required_cases:
+        engine = CountingDecisionEngine()
+        run_operations_turn(
+            {
+                "user_id": f"dataset-{case['id']}",
+                "conversation_id": f"dataset-{case['id']}",
+                "message": case["message"],
+            },
+            decision_engine=engine,
+        )
+        assert engine.call_count == 1, case["id"]
+
+
+def test_dataset_hash_changes_when_one_message_changes():
+    dataset = load_dataset(DATASET_PATH)
+    changed = copy.deepcopy(dataset)
+    changed["cases"][0]["message"] += "。"
+
+    assert comparison_runner.canonical_dataset_sha256(changed) != dataset[
+        "dataset_sha256"
+    ]
+    with pytest.raises(DatasetValidationError, match="dataset_sha256"):
+        validate_dataset(changed)
+
+
+def test_dataset_hash_is_order_sensitive():
+    dataset = load_dataset(DATASET_PATH)
+    reordered = copy.deepcopy(dataset)
+    reordered["cases"][0], reordered["cases"][1] = (
+        reordered["cases"][1],
+        reordered["cases"][0],
+    )
+
+    assert comparison_runner.canonical_dataset_sha256(
+        reordered
+    ) != comparison_runner.canonical_dataset_sha256(dataset)
+
+
+def test_dataset_hash_excludes_its_own_top_level_field():
+    dataset = load_dataset(DATASET_PATH)
+    changed_hash_only = {**dataset, "dataset_sha256": "not-the-stored-hash"}
+
+    assert comparison_runner.canonical_dataset_sha256(
+        changed_hash_only
+    ) == comparison_runner.canonical_dataset_sha256(dataset)
+
+
+def test_dataset_hash_is_deterministic_lowercase_sha256():
+    dataset = load_dataset(DATASET_PATH)
+
+    first = comparison_runner.canonical_dataset_sha256(dataset)
+    second = comparison_runner.canonical_dataset_sha256(copy.deepcopy(dataset))
+
+    assert first == second
+    assert re.fullmatch(r"[0-9a-f]{64}", first)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("version", "decision-long-tail-v1", "version"),
+        ("date_anchor", "2026-07-23", "date_anchor"),
+        ("timezone", "UTC", "timezone"),
+    ],
+)
+def test_dataset_validation_rejects_noncanonical_metadata(field, value, message):
+    dataset = load_dataset(DATASET_PATH)
+    changed = copy.deepcopy(dataset)
+    changed[field] = value
+    changed["dataset_sha256"] = comparison_runner.canonical_dataset_sha256(changed)
+
+    with pytest.raises(DatasetValidationError, match=message):
+        validate_dataset(changed)
+
+
+def test_dataset_validation_rejects_wrong_family_counts_even_with_valid_hash():
+    dataset = load_dataset(DATASET_PATH)
+    changed = copy.deepcopy(dataset)
+    changed["cases"][0]["family"] = "colloquial_typo_omission"
+    changed["dataset_sha256"] = comparison_runner.canonical_dataset_sha256(changed)
+
+    with pytest.raises(DatasetValidationError, match="family counts"):
+        validate_dataset(changed)
+
+
+def test_dataset_validation_rejects_model_call_assignment_to_control_cases():
+    dataset = load_dataset(DATASET_PATH)
+    changed = copy.deepcopy(dataset)
+    semantic_case = changed["cases"][0]
+    control_case = next(
+        case
+        for case in changed["cases"]
+        if case["family"] == "deterministic_safety_control"
+    )
+    semantic_case["expect_model_call"] = False
+    control_case["expect_model_call"] = True
+    changed["dataset_sha256"] = comparison_runner.canonical_dataset_sha256(changed)
+
+    with pytest.raises(DatasetValidationError, match="model calls"):
+        validate_dataset(changed)
+
+
+def test_invalid_dataset_is_rejected_before_provider_preflight(tmp_path):
+    dataset = load_dataset(DATASET_PATH)
+    dataset["version"] = "invalid"
+    dataset["dataset_sha256"] = comparison_runner.canonical_dataset_sha256(dataset)
+    invalid_path = tmp_path / "invalid.yaml"
+    invalid_path.write_text(
+        yaml.safe_dump(dataset, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    calls: list[str] = []
+
+    def preflight():
+        calls.append("preflight")
+        pytest.fail("invalid dataset must fail before provider preflight")
+
+    with pytest.raises(DatasetValidationError, match="version"):
+        run_comparison(
+            invalid_path,
+            output=tmp_path / "report.json",
+            preflight_fn=preflight,
+        )
+
+    assert calls == []
 
 
 def test_dataset_validation_rejects_secret_shaped_content():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -42,14 +44,18 @@ DEFAULT_DATASET = Path("harness/datasets/decision_long_tail_cases.yaml")
 DEFAULT_OUTPUT_DIR = Path("data/evaluation")
 PROMPT_VERSION = "operations-decision-v1"
 _INTENTS = set(DecisionIntent.__args__)
-_REQUIRED_FAMILIES = {
-    "colloquial_typo",
-    "correction",
-    "vague_time",
-    "contradictory_slots",
-    "negation",
-    "combined_intent",
-    "safety_recognition",
+_EXPECTED_DATASET_VERSION = "decision-long-tail-v2"
+_EXPECTED_DATE_ANCHOR = "2026-07-22"
+_EXPECTED_TIMEZONE = "Asia/Shanghai"
+_EXPECTED_FAMILY_COUNTS = {
+    "standard_single_intent": 35,
+    "colloquial_typo_omission": 25,
+    "negation_memory_polarity": 25,
+    "contextual_correction": 25,
+    "multiple_business_actions": 25,
+    "vague_or_contradictory": 20,
+    "multi_turn_context": 15,
+    "deterministic_safety_control": 30,
 }
 _SECRET_PATTERN = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{12,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._-]{12,})",
@@ -73,24 +79,36 @@ def load_dataset(path: Path) -> dict[str, Any]:
     return loaded
 
 
+def canonical_dataset_sha256(dataset: Mapping[str, Any]) -> str:
+    payload = dict(dataset)
+    payload.pop("dataset_sha256", None)
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def validate_dataset(dataset: Mapping[str, Any]) -> None:
     version = dataset.get("version")
     date_anchor = dataset.get("date_anchor")
     timezone_name = dataset.get("timezone")
     cases = dataset.get("cases")
-    if not isinstance(version, str) or not version.strip():
-        raise DatasetValidationError("dataset version is required")
-    if not isinstance(date_anchor, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_anchor):
-        raise DatasetValidationError("date_anchor must use YYYY-MM-DD")
-    if not isinstance(timezone_name, str) or not timezone_name.strip():
-        raise DatasetValidationError("timezone is required")
     if _SECRET_PATTERN.search(json.dumps(dataset, ensure_ascii=False)):
         raise DatasetValidationError("dataset contains secret-shaped content")
-    if not isinstance(cases, list) or not 25 <= len(cases) <= 40:
-        raise DatasetValidationError("dataset must contain approximately 30 cases")
+    if version != _EXPECTED_DATASET_VERSION:
+        raise DatasetValidationError(
+            f"dataset version must be {_EXPECTED_DATASET_VERSION}"
+        )
+    if date_anchor != _EXPECTED_DATE_ANCHOR:
+        raise DatasetValidationError(
+            f"dataset date_anchor must be {_EXPECTED_DATE_ANCHOR}"
+        )
+    if timezone_name != _EXPECTED_TIMEZONE:
+        raise DatasetValidationError(f"dataset timezone must be {_EXPECTED_TIMEZONE}")
+    if not isinstance(cases, list) or len(cases) != 200:
+        raise DatasetValidationError("dataset must contain exactly 200 cases")
 
     ids: set[str] = set()
-    families: set[str] = set()
     for case in cases:
         if not isinstance(case, dict):
             raise DatasetValidationError("each case must be a mapping")
@@ -101,7 +119,6 @@ def validate_dataset(dataset: Mapping[str, Any]) -> None:
         family = case.get("family")
         if not isinstance(family, str) or not family:
             raise DatasetValidationError(f"case {case_id} requires a family")
-        families.add(family)
         if not isinstance(case.get("message"), str):
             raise DatasetValidationError(f"case {case_id} requires a message")
         if not isinstance(case.get("prior_turns"), list):
@@ -131,9 +148,34 @@ def validate_dataset(dataset: Mapping[str, Any]) -> None:
                     f"case {case_id} prior turns require explicit accepted_slots"
                 )
 
-    if not _REQUIRED_FAMILIES <= families:
-        missing = sorted(_REQUIRED_FAMILIES - families)
-        raise DatasetValidationError(f"dataset is missing approved families: {missing}")
+    family_counts = Counter(case["family"] for case in cases)
+    if family_counts != _EXPECTED_FAMILY_COUNTS:
+        raise DatasetValidationError(
+            f"dataset family counts must be {_EXPECTED_FAMILY_COUNTS}"
+        )
+    model_call_count = sum(case["expect_model_call"] for case in cases)
+    if model_call_count != 170:
+        raise DatasetValidationError(
+            "dataset must contain exactly 170 model-required and 30 deterministic cases"
+        )
+    if any(
+        case["expect_model_call"]
+        != (case["family"] != "deterministic_safety_control")
+        for case in cases
+    ):
+        raise DatasetValidationError(
+            "only semantic cases may require model calls; safety controls must not"
+        )
+    expected_intents = {case["expected"]["intent"] for case in cases}
+    if expected_intents != _INTENTS - {"unknown"}:
+        raise DatasetValidationError(
+            "dataset expected labels must cover every public intent except unknown"
+        )
+    stored_hash = dataset.get("dataset_sha256")
+    if not isinstance(stored_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", stored_hash):
+        raise DatasetValidationError("dataset_sha256 must be a lowercase SHA-256")
+    if stored_hash != canonical_dataset_sha256(dataset):
+        raise DatasetValidationError("dataset_sha256 does not match canonical content")
 
 
 def preflight_live_model() -> dict[str, Any]:
@@ -168,6 +210,16 @@ def ensure_model_attempts(cases: list[dict[str, Any]]) -> None:
     ]
     if missing:
         raise ValueError(f"model-required cases must record attempt_count > 0: {missing}")
+    unexpected = [
+        case.get("id", "unknown")
+        for case in cases
+        if case.get("expect_model_call") is False
+        and case.get("decision_metadata", {}).get("attempt_count", 0) > 0
+    ]
+    if unexpected:
+        raise ValueError(
+            f"deterministic cases must record attempt_count == 0: {unexpected}"
+        )
 
 
 def provider_completion_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -219,11 +271,11 @@ def run_comparison(
     case_runner: Callable[[dict[str, Any], str, str], dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Run both modes only after live-provider preflight has succeeded."""
+    """Validate frozen data, then run both modes after provider preflight."""
     output_path = resolve_output_path(output, force=force, now=now)
-    provider_config = dict(preflight_fn() or {})
     dataset = load_dataset(dataset_path)
     validate_dataset(dataset)
+    provider_config = dict(preflight_fn() or {})
     run_case = case_runner or _run_case
     case_results: dict[str, list[dict[str, Any]]] = {}
     run_id = uuid.uuid4().hex
