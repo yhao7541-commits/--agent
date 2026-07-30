@@ -1,7 +1,7 @@
 import os
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 DecisionIntent = Literal[
@@ -24,6 +24,36 @@ DecisionSource = Literal[
     "confirmed_action",
     "confirmation_rejected",
 ]
+BoundaryReason = Literal[
+    "explicit_delete_memory",
+    "multiple_business_actions",
+    "new_booking_correction",
+    "existing_booking_change",
+    "colloquial_cancel",
+]
+
+
+class BoundaryResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    outcome: Literal["resolved", "defer"]
+    intent: DecisionIntent | None = None
+    requires_clarification: bool = False
+    reason: BoundaryReason | None = None
+
+    @model_validator(mode="after")
+    def validate_resolution(self) -> "BoundaryResolution":
+        if self.outcome == "defer":
+            if self.intent is not None or self.reason is not None:
+                raise ValueError("deferred boundaries cannot contain a decision")
+            if self.requires_clarification:
+                raise ValueError("deferred boundaries cannot require clarification")
+            return self
+        if self.intent is None or self.reason is None:
+            raise ValueError("resolved boundaries require intent and reason")
+        if self.requires_clarification != (self.intent == "clarification"):
+            raise ValueError("clarification flag must match the resolved intent")
+        return self
 
 
 class BookingSlotCandidates(BaseModel):
