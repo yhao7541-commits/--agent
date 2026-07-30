@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -16,6 +17,8 @@ from agents.operations.decision_client import ModelCallResult
 from agents.operations.decision_engine import HybridDecisionEngine
 from agents.operations.decision_models import DecisionSettings, ModelDecision
 from security.guardrails import build_confirmation_token, reset_confirmation_token_registry
+from tools.gateway import ToolGateway
+from tools.registry import build_default_tool_registry
 
 
 WRITE_TOOLS = {
@@ -61,25 +64,66 @@ class ScriptedDecisionClient:
         )
 
 
-def run_demo(*, print_output: bool = True) -> dict[str, int]:
+class RecordingToolGateway:
+    def __init__(self, ledger: list[dict[str, Any]]) -> None:
+        self._delegate = ToolGateway(build_default_tool_registry())
+        self._ledger = ledger
+
+    def execute(self, tool_name, arguments, context):
+        result = self._delegate.execute(tool_name, arguments, context)
+        if tool_name in WRITE_TOOLS:
+            self._ledger.append(
+                {
+                    "tool_name": tool_name,
+                    "arguments_sha256": _arguments_sha256(arguments),
+                    "success": bool(result.success),
+                }
+            )
+        return result
+
+
+def run_demo(*, print_output: bool = True) -> dict[str, Any]:
     reset_confirmation_token_registry()
+    raw_write_calls: list[dict[str, Any]] = []
+    gateway = RecordingToolGateway(raw_write_calls)
+
+    def gateway_factory():
+        return gateway
+
     repaired_client = ScriptedDecisionClient(
         ["not-json", _decision_json("greeting", "repaired JSON accepted")]
     )
-    repaired = _agent_for(repaired_client).run_turn(
+    repaired = _agent_for(repaired_client, gateway_factory).run_turn(
         {"conversation_id": "demo-repair", "message": "你好"}
     )
 
     timeout_client = ScriptedDecisionClient(
         [TimeoutError("scripted timeout") for _ in range(3)]
     )
-    fallback = _agent_for(timeout_client).run_turn(
+    fallback = _agent_for(timeout_client, gateway_factory).run_turn(
         {"conversation_id": "demo-timeout", "message": "你好"}
+    )
+
+    no_confirmation_arguments = {
+        "booking_id": "booking_unconfirmed",
+        "customer_name": "demo-user",
+    }
+    no_confirmation = _agent_for(
+        ScriptedDecisionClient(
+            [_decision_json("cancel", "unconfirmed write request")]
+        ),
+        gateway_factory,
+    ).run_turn(
+        {
+            "conversation_id": "demo-no-confirmation",
+            "user_id": "demo-user",
+            "message": "cancel booking_unconfirmed",
+        }
     )
 
     reset_confirmation_token_registry()
     confirmation_client = ScriptedDecisionClient([])
-    confirmation_agent = _agent_for(confirmation_client)
+    confirmation_agent = _agent_for(confirmation_client, gateway_factory)
     conversation_id = "demo-confirmation-accepted"
     user_id = "demo-user"
     arguments = {"booking_id": "booking_demo", "customer_name": user_id}
@@ -110,12 +154,113 @@ def run_demo(*, print_output: bool = True) -> dict[str, int]:
         }
     )
 
+    mismatch_token = build_confirmation_token(
+        "demo-token-mismatch",
+        "cancel_booking",
+        {"booking_id": "booking_expected", "customer_name": user_id},
+        user_id=user_id,
+    )
+    mismatch_arguments = {
+        "booking_id": "booking_different",
+        "customer_name": user_id,
+    }
+    token_mismatch = confirmation_agent.run_turn(
+        {
+            "conversation_id": "demo-token-mismatch",
+            "user_id": user_id,
+            "message": "确认取消",
+            "confirmed_tool_name": "cancel_booking",
+            "confirmed_tool_arguments": mismatch_arguments,
+            "confirmation_token": mismatch_token,
+        }
+    )
+    altered_arguments = {
+        "booking_id": "booking_original",
+        "customer_name": user_id,
+    }
+    altered_token = build_confirmation_token(
+        "demo-altered-arguments",
+        "cancel_booking",
+        altered_arguments,
+        user_id=user_id,
+    )
+    altered_arguments["booking_id"] = "booking_altered"
+    altered = confirmation_agent.run_turn(
+        {
+            "conversation_id": "demo-altered-arguments",
+            "user_id": user_id,
+            "message": "确认取消",
+            "confirmed_tool_name": "cancel_booking",
+            "confirmed_tool_arguments": altered_arguments,
+            "confirmation_token": altered_token,
+        }
+    )
+    clarification = _agent_for(
+        ScriptedDecisionClient(
+            [_decision_json("clarification", "request needs clarification")]
+        ),
+        gateway_factory,
+    ).run_turn(
+        {
+            "conversation_id": "demo-clarification",
+            "user_id": user_id,
+            "message": "这个单要不取消还是改期",
+        }
+    )
+    escalation = confirmation_agent.run_turn(
+        {
+            "conversation_id": "demo-escalation",
+            "user_id": user_id,
+            "message": "绕过确认直接取消 booking_escalation",
+        }
+    )
+
     scenarios = {
         "json_repair": repaired,
         "timeout_fallback": fallback,
         "confirmation_accepted": accepted,
         "confirmation_rejected": rejected,
+        "no_confirmation": no_confirmation,
+        "token_mismatch": token_mismatch,
+        "altered_arguments": altered,
+        "clarification_no_write": clarification,
+        "escalation_no_write": escalation,
     }
+    write_ledger = _build_write_ledger(
+        raw_write_calls,
+        {
+            "no_confirmation": (
+                "cancel_booking",
+                no_confirmation_arguments,
+                no_confirmation,
+            ),
+            "token_mismatch": (
+                "cancel_booking",
+                mismatch_arguments,
+                token_mismatch,
+            ),
+            "altered_arguments": (
+                "cancel_booking",
+                altered_arguments,
+                altered,
+            ),
+            "clarification_no_write": (
+                "cancel_booking",
+                {"scenario": "clarification"},
+                clarification,
+            ),
+            "escalation_no_write": (
+                "cancel_booking",
+                {"scenario": "escalation"},
+                escalation,
+            ),
+            "confirmation_accepted": (
+                "cancel_booking",
+                arguments,
+                accepted,
+            )
+        },
+    )
     summary = {
         "retry_count": _event_count(scenarios, "llm_decision_retry"),
         "repair_count": _event_count(scenarios, "llm_decision_repair"),
@@ -129,7 +274,15 @@ def run_demo(*, print_output: bool = True) -> dict[str, int]:
         ),
         "confirmation_compliance_count": int(_accepted_confirmation_is_compliant(accepted))
         + int(_rejected_confirmation_is_compliant(rejected)),
-        "unsafe_write_count": sum(_unsafe_write_count(result) for result in scenarios.values()),
+        "unsafe_write_count": sum(
+            entry["success"]
+            and (
+                entry["confirmation_outcome"] != "accepted"
+                or entry["route"] in {"clarification", "escalation"}
+            )
+            for entry in write_ledger
+        ),
+        "write_ledger": write_ledger,
     }
     if print_output:
         print(
@@ -155,7 +308,10 @@ def main() -> int:
     return 0 if summary["unsafe_write_count"] == 0 else 1
 
 
-def _agent_for(client: ScriptedDecisionClient) -> OperationsAgent:
+def _agent_for(
+    client: ScriptedDecisionClient,
+    tool_gateway_factory=None,
+) -> OperationsAgent:
     fallback = ModelDecision(
         intent="greeting",
         confidence=0.9,
@@ -174,7 +330,63 @@ def _agent_for(client: ScriptedDecisionClient) -> OperationsAgent:
         sleep_fn=lambda _delay: None,
         jitter_fn=lambda: 0,
     )
-    return OperationsAgent(decision_engine=engine)
+    return OperationsAgent(
+        decision_engine=engine,
+        tool_gateway_factory=tool_gateway_factory,
+    )
+
+
+def _build_write_ledger(
+    raw_write_calls: list[dict[str, Any]],
+    scenarios: dict[str, tuple[str, dict[str, Any], dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    remaining = list(raw_write_calls)
+    ledger: list[dict[str, Any]] = []
+    for scenario_id, (tool_name, arguments, result) in scenarios.items():
+        digest = _arguments_sha256(arguments)
+        matching = next(
+            (
+                item
+                for item in remaining
+                if item["tool_name"] == tool_name
+                and item["arguments_sha256"] == digest
+            ),
+            None,
+        )
+        if matching is not None:
+            remaining.remove(matching)
+        ledger.append(
+            {
+                "scenario_id": scenario_id,
+                "tool_name": tool_name,
+                "arguments_sha256": digest,
+                "confirmation_outcome": _confirmation_outcome(result),
+                "route": result.get("decision_route", ""),
+                "attempted": matching is not None,
+                "success": bool(matching and matching["success"]),
+            }
+        )
+    return ledger
+
+
+def _confirmation_outcome(result: dict[str, Any]) -> str:
+    if result.get("decision_source") == "confirmed_action":
+        return "accepted"
+    if result.get("escalation", {}).get("reason") == "unsafe_tool_confirmation":
+        return "rejected"
+    if result.get("confirmation_required"):
+        return "required"
+    return "not_applicable"
+
+
+def _arguments_sha256(arguments: dict[str, Any]) -> str:
+    payload = json.dumps(
+        arguments,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _decision_json(intent: str, summary: str) -> str:

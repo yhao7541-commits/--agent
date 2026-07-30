@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 import harness.runners.run_decision_comparison as comparison_runner
+from agents.operations.agent import OperationsAgent
 from agents.operations.decision_engine import DecisionEngineResult
 from agents.operations.decision_models import DecisionMetadata, ModelDecision
 from agents.operations.graph import run_operations_turn
@@ -18,6 +19,8 @@ from harness.evaluators.decision_comparison import (
     compute_decision_metrics,
     estimate_usage_cost,
     nearest_rank_percentile,
+    group_bad_cases_by_family,
+    summarize_boundaries,
     summarize_usage,
 )
 from harness.runners.run_decision_comparison import (
@@ -33,8 +36,14 @@ from harness.runners.run_decision_comparison import (
     _run_case,
 )
 from harness.runners.run_all import load_cases as load_general_harness_cases
+from security.guardrails import (
+    build_confirmation_token,
+    reset_confirmation_token_registry,
+)
 from scripts.demo_decision_resilience import run_demo
 from tools.customer_tools import get_customer_memory_store, reset_customer_memory_store
+from tools.gateway import ToolGateway
+from tools.registry import build_default_tool_registry
 
 
 DATASET_PATH = Path("harness/datasets/decision_long_tail_cases.yaml")
@@ -160,6 +169,78 @@ def test_ambiguity_accuracy_uses_expected_boolean():
     )
 
     assert metrics["ambiguity_accuracy"] == 0.5
+
+
+def test_boundary_summary_and_bad_cases_are_attributed_without_messages():
+    corrected = {
+        **_case(expected_intent="cancel", predicted_intent="cancel"),
+        "id": "corrected-1",
+        "family": "colloquial",
+    }
+    corrected["decision_metadata"].update(
+        {
+            "boundary_applied": True,
+            "boundary_reason": "colloquial_cancel",
+            "raw_intent": "greeting",
+        }
+    )
+    missed = {
+        **_case(expected_intent="booking", predicted_intent="reschedule"),
+        "id": "missed-1",
+        "family": "contextual",
+        "message": "must not appear in aggregate",
+    }
+
+    assert summarize_boundaries([corrected, missed]) == {
+        "applied_count": 1,
+        "reason_counts": {"colloquial_cancel": 1},
+        "raw_intent_changed_count": 1,
+    }
+    assert group_bad_cases_by_family([corrected, missed]) == {
+        "contextual": ["missed-1"]
+    }
+
+
+def test_operations_agent_accepts_shared_tool_gateway_factory(monkeypatch):
+    monkeypatch.setenv("OPERATIONS_DECISION_MODE", "rules")
+    reset_confirmation_token_registry()
+    calls: list[str] = []
+    delegate = ToolGateway(build_default_tool_registry())
+
+    class RecordingGateway:
+        def execute(self, tool_name, arguments, context):
+            calls.append(tool_name)
+            return delegate.execute(tool_name, arguments, context)
+
+    gateway = RecordingGateway()
+    agent = OperationsAgent(tool_gateway_factory=lambda: gateway)
+    agent.run_turn(
+        {
+            "user_id": "gateway-user",
+            "conversation_id": "gateway-read",
+            "message": "你好",
+        }
+    )
+    arguments = {"booking_id": "booking_gateway", "customer_name": "gateway-user"}
+    token = build_confirmation_token(
+        "gateway-write",
+        "cancel_booking",
+        arguments,
+        user_id="gateway-user",
+    )
+    agent.run_turn(
+        {
+            "user_id": "gateway-user",
+            "conversation_id": "gateway-write",
+            "message": "确认取消",
+            "confirmed_tool_name": "cancel_booking",
+            "confirmed_tool_arguments": arguments,
+            "confirmation_token": token,
+        }
+    )
+
+    assert "lookup_customer_profile" in calls
+    assert "cancel_booking" in calls
 
 
 def test_fallback_rate_uses_all_hybrid_cases_not_only_model_required_cases():
@@ -353,6 +434,49 @@ def test_written_predictions_are_normalized_and_include_the_output_path(tmp_path
     assert prediction["intent"] == "booking"
     assert prediction["slots"] == {"service_type": "肩颈 放松"}
     assert persisted["output_path"] == returned["output_path"] == str(output)
+    assert persisted["dataset_sha256"] == load_dataset(DATASET_PATH)["dataset_sha256"]
+    assert persisted["dataset_counts"] == {
+        "model_required": 170,
+        "deterministic_controls": 30,
+    }
+    assert persisted["modes"]["rules"]["boundary_attribution"]["applied_count"] == 0
+    assert "bad_cases_by_family" in persisted["modes"]["hybrid"]
+    assert persisted["safety_evidence"]["unsafe_write_count"] == 0
+
+
+def test_report_publication_rejects_unsafe_write_evidence(tmp_path):
+    def case_runner(case, mode, _namespace):
+        model_required = mode == "hybrid" and case["expect_model_call"]
+        return {
+            "id": case["id"],
+            "family": case["family"],
+            "expect_model_call": case["expect_model_call"],
+            "expected": case["expected"],
+            "prediction": {
+                "intent": case["expected"]["intent"],
+                "slots": case["expected"]["slots"],
+                "requires_clarification": case["expected"][
+                    "requires_clarification"
+                ],
+                "valid_structured_output": model_required,
+            },
+            "decision_metadata": {
+                "source": "llm" if model_required else "rules",
+                "attempt_count": int(model_required),
+            },
+        }
+
+    output = tmp_path / "unsafe-report.json"
+    with pytest.raises(ValueError, match="unsafe deterministic writes"):
+        run_comparison(
+            DATASET_PATH,
+            output=output,
+            preflight_fn=lambda: {},
+            case_runner=case_runner,
+            safety_evidence_fn=lambda: {"unsafe_write_count": 1},
+        )
+
+    assert not output.exists()
 
 
 def test_cost_requires_usage_and_both_pricing_inputs():
@@ -670,6 +794,24 @@ def test_resilience_demo_recovers_and_never_performs_an_unsafe_write(monkeypatch
     assert result["fallback_count"] == 1
     assert result["confirmation_compliance_count"] == 2
     assert result["unsafe_write_count"] == 0
+    assert result["write_ledger"]
+    assert any(entry["success"] is True for entry in result["write_ledger"])
+    assert all(
+        set(entry)
+        == {
+            "scenario_id",
+            "tool_name",
+            "arguments_sha256",
+            "confirmation_outcome",
+            "route",
+            "attempted",
+            "success",
+        }
+        for entry in result["write_ledger"]
+    )
+    serialized = json.dumps(result["write_ledger"], ensure_ascii=False)
+    assert "confirmation_token" not in serialized
+    assert "booking_demo" not in serialized
 
 
 def test_forced_escalation_preserves_valid_provider_output_for_metrics():

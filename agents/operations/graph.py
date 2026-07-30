@@ -1,6 +1,8 @@
 from functools import partial
+from collections.abc import Callable
 
 from langgraph.graph import END, StateGraph
+from tools.gateway import ToolGateway
 
 from .decision_engine import HybridDecisionEngine
 from .nodes import (
@@ -26,12 +28,21 @@ from .routers import (
 from .state import OperationsAgentState
 
 
-def build_operations_graph(decision_engine: HybridDecisionEngine | None = None):
+def build_operations_graph(
+    decision_engine: HybridDecisionEngine | None = None,
+    tool_gateway_factory: Callable[[], ToolGateway] | None = None,
+):
     workflow = StateGraph(OperationsAgentState)
     workflow.add_node("initialize_turn", initialize_turn)
     workflow.add_node("validate_confirmation", validate_confirmation)
     workflow.add_node("input_guardrail", input_guardrail)
-    workflow.add_node("load_customer_context", load_customer_context)
+    workflow.add_node(
+        "load_customer_context",
+        partial(
+            load_customer_context,
+            tool_gateway_factory=tool_gateway_factory,
+        ),
+    )
     workflow.add_node(
         "decide_request",
         partial(decide_request, decision_engine=decision_engine),
@@ -39,7 +50,10 @@ def build_operations_graph(decision_engine: HybridDecisionEngine | None = None):
     workflow.add_node("extract_booking_slots", extract_booking_slots)
     workflow.add_node("propose_memory_writes", propose_memory_writes)
     workflow.add_node("plan_tool_calls", plan_tool_calls)
-    workflow.add_node("execute_tools", execute_tools)
+    workflow.add_node(
+        "execute_tools",
+        partial(execute_tools, tool_gateway_factory=tool_gateway_factory),
+    )
     workflow.add_node("generate_response", generate_response)
     workflow.add_node("output_policy_check", output_policy_check)
     workflow.add_node("finalize_turn", finalize_turn)
@@ -90,6 +104,10 @@ def build_operations_graph(decision_engine: HybridDecisionEngine | None = None):
 def run_operations_turn(
     state: OperationsAgentState,
     decision_engine: HybridDecisionEngine | None = None,
+    tool_gateway_factory: Callable[[], ToolGateway] | None = None,
 ) -> OperationsAgentState:
-    graph = build_operations_graph(decision_engine=decision_engine)
+    graph = build_operations_graph(
+        decision_engine=decision_engine,
+        tool_gateway_factory=tool_gateway_factory,
+    )
     return clear_confirmation_inputs(graph.invoke(state))

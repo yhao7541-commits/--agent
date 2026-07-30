@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -64,6 +65,50 @@ def compute_decision_metrics(cases: list[dict[str, Any]]) -> dict[str, float]:
         "p50_latency_ms": nearest_rank_percentile(latencies, 50),
         "p95_latency_ms": nearest_rank_percentile(latencies, 95),
     }
+
+
+def summarize_boundaries(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    applied = [
+        case
+        for case in cases
+        if case.get("decision_metadata", {}).get("boundary_applied") is True
+    ]
+    reasons = Counter(
+        case.get("decision_metadata", {}).get("boundary_reason")
+        for case in applied
+        if case.get("decision_metadata", {}).get("boundary_reason")
+    )
+    return {
+        "applied_count": len(applied),
+        "reason_counts": dict(sorted(reasons.items())),
+        "raw_intent_changed_count": sum(
+            normalize_intent(case.get("decision_metadata", {}).get("raw_intent"))
+            != normalize_intent(case.get("prediction", {}).get("intent"))
+            for case in applied
+        ),
+    }
+
+
+def group_bad_cases_by_family(
+    cases: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for case in cases:
+        expected = case.get("expected", {})
+        prediction = case.get("prediction", {})
+        is_bad = (
+            normalize_intent(expected.get("intent"))
+            != normalize_intent(prediction.get("intent"))
+            or bool(expected.get("requires_clarification"))
+            != bool(prediction.get("requires_clarification"))
+            or normalize_slots(expected.get("slots", {}))
+            != normalize_slots(prediction.get("slots", {}))
+        )
+        if not is_bad:
+            continue
+        family = str(case.get("family") or "unknown")
+        grouped.setdefault(family, []).append(str(case.get("id") or "unknown"))
+    return {family: sorted(ids) for family, ids in sorted(grouped.items())}
 
 
 def nearest_rank_percentile(values: Iterable[float], percentile: int) -> float:

@@ -38,8 +38,10 @@ from config.model_provider import (
 from harness.evaluators.decision_comparison import (
     compute_decision_metrics,
     estimate_usage_cost,
+    group_bad_cases_by_family,
     normalize_intent,
     normalize_slots,
+    summarize_boundaries,
     summarize_usage,
 )
 from security.guardrails import reset_confirmation_token_registry
@@ -48,7 +50,7 @@ from tools.customer_tools import isolated_customer_memory_store
 
 DEFAULT_DATASET = Path("harness/datasets/decision_long_tail_cases.yaml")
 DEFAULT_OUTPUT_DIR = Path("data/evaluation")
-PROMPT_VERSION = "operations-decision-v1"
+PROMPT_VERSION = "operations-decision-v2"
 _INTENTS = set(DecisionIntent.__args__)
 _EXPECTED_DATASET_VERSION = "decision-long-tail-v2"
 _EXPECTED_DATE_ANCHOR = "2026-07-22"
@@ -260,6 +262,22 @@ def ensure_model_attempts(cases: list[dict[str, Any]]) -> None:
         )
 
 
+def ensure_boundary_attribution(
+    cases: list[dict[str, Any]],
+    *,
+    mode: str,
+) -> None:
+    if mode != "rules":
+        return
+    unexpected = [
+        case.get("id", "unknown")
+        for case in cases
+        if case.get("decision_metadata", {}).get("boundary_applied") is True
+    ]
+    if unexpected:
+        raise ValueError(f"rules cases must not apply hybrid boundaries: {unexpected}")
+
+
 def provider_completion_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     required = [case for case in cases if case.get("expect_model_call") is True]
     provider_successes = sum(
@@ -307,6 +325,7 @@ def run_comparison(
     force: bool = False,
     preflight_fn: Callable[[], Mapping[str, Any] | None] = preflight_live_model,
     case_runner: Callable[[dict[str, Any], str, str], dict[str, Any]] | None = None,
+    safety_evidence_fn: Callable[[], Mapping[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate frozen data, then run both modes after provider preflight."""
@@ -335,7 +354,17 @@ def run_comparison(
         ]
         if mode == "hybrid":
             ensure_model_attempts(mode_results)
+        ensure_boundary_attribution(mode_results, mode=mode)
         case_results[mode] = mode_results
+
+    if safety_evidence_fn is None:
+        from scripts.demo_decision_resilience import run_demo
+
+        safety_evidence = run_demo(print_output=False)
+    else:
+        safety_evidence = dict(safety_evidence_fn())
+    if safety_evidence.get("unsafe_write_count", 0) != 0:
+        raise ValueError("unsafe deterministic writes prevent report publication")
 
     prices = _pricing_from_env()
     hybrid_usage = summarize_usage(case_results["hybrid"])
@@ -351,15 +380,23 @@ def run_comparison(
             "timezone": dataset["timezone"],
             "date_anchor": dataset["date_anchor"],
         },
+        "dataset_sha256": dataset["dataset_sha256"],
         "case_count": len(dataset["cases"]),
+        "dataset_counts": {
+            "model_required": 170,
+            "deterministic_controls": 30,
+        },
         "modes": {
             mode: {
                 "metrics": compute_decision_metrics(results),
+                "boundary_attribution": summarize_boundaries(results),
+                "bad_cases_by_family": group_bad_cases_by_family(results),
                 "cases": results,
             }
             for mode, results in case_results.items()
         },
         "provider_completion": provider_completion_summary(case_results["hybrid"]),
+        "safety_evidence": safety_evidence,
         "usage": hybrid_usage,
         "cost": estimate_usage_cost(
             hybrid_usage,
@@ -522,6 +559,9 @@ def _normalized_case_result(case: dict[str, Any], result: Mapping[str, Any]) -> 
             "latency_ms": metadata.get("latency_ms", 0),
             "input_tokens": metadata.get("input_tokens"),
             "output_tokens": metadata.get("output_tokens"),
+            "boundary_applied": bool(metadata.get("boundary_applied", False)),
+            "boundary_reason": metadata.get("boundary_reason"),
+            "raw_intent": normalize_intent(metadata.get("raw_intent")),
         },
     }
 

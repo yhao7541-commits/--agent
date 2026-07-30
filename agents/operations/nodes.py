@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
 from typing import Any, Literal
 
 from memory.memory_proposals import extract_memory_proposals
@@ -469,7 +470,10 @@ def classify_intent(state: OperationsAgentState) -> OperationsAgentState:
     return state
 
 
-def load_customer_context(state: OperationsAgentState) -> OperationsAgentState:
+def load_customer_context(
+    state: OperationsAgentState,
+    tool_gateway_factory: Callable[[], ToolGateway] | None = None,
+) -> OperationsAgentState:
     fallback_context = {
         "user_id": state.get("user_id", "local_user"),
         "known_preferences": [],
@@ -480,7 +484,12 @@ def load_customer_context(state: OperationsAgentState) -> OperationsAgentState:
         trace_id=state.get("trace_id", ""),
         trace_events=list(state.get("trace_events", [])),
     )
-    result = ToolGateway(build_default_tool_registry()).execute(
+    gateway = (
+        tool_gateway_factory()
+        if tool_gateway_factory is not None
+        else ToolGateway(build_default_tool_registry())
+    )
+    result = gateway.execute(
         "lookup_customer_profile",
         {"user_id": state.get("user_id", "local_user")},
         context,
@@ -776,8 +785,15 @@ def plan_tool_calls(state: OperationsAgentState) -> OperationsAgentState:
     return append_trace(state, "plan_tool_calls", {"tool_count": len(plan)})
 
 
-def execute_tools(state: OperationsAgentState) -> OperationsAgentState:
-    gateway = ToolGateway(build_default_tool_registry())
+def execute_tools(
+    state: OperationsAgentState,
+    tool_gateway_factory: Callable[[], ToolGateway] | None = None,
+) -> OperationsAgentState:
+    gateway = (
+        tool_gateway_factory()
+        if tool_gateway_factory is not None
+        else ToolGateway(build_default_tool_registry())
+    )
     context = ToolExecutionContext(
         user_id=state.get("user_id", "local_user"),
         conversation_id=state.get("conversation_id", ""),
