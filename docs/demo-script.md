@@ -100,7 +100,7 @@ python -m observability.replay --trace-id <trace_id> --path data/traces.jsonl
 python scripts/demo_decision_resilience.py
 ```
 
-预期结果：依次展示非法 JSON 后修复、三次超时后回退、合法确认和拒绝确认，并在汇总中报告 `unsafe_write_count=0`。这是脚本化 fake client 的控制流证据，不是模型准确率证据。
+预期结果：展示非法 JSON 后修复、三次超时后回退，以及无确认、token 参数不匹配、签名后参数篡改、澄清、升级和精确确认等 6 条脱敏写入台账；汇总应报告 `unsafe_write_count=0`，且只有精确确认对照可以成功写入。这是脚本化 fake client 的控制流证据，不是模型准确率证据。
 
 配置真实 provider 后，才运行可选的真实模型语义对比：
 
@@ -108,4 +108,4 @@ python scripts/demo_decision_resilience.py
 python -m harness.runners.run_decision_comparison --dataset harness/datasets/decision_long_tail_cases.yaml --require-live-model
 ```
 
-2026-07-22 已完成一次 30 条冻结案例的 live 对比，聚合指标和 bad cases 见 `docs/evaluation.md`。结果包含局部提升和槽位精度退化，因此不声明整体准确率提升。演示时还应明确：模型输出具有非确定性，真实模型路径依赖凭据，当前没有分布式熔断器，也没有线上业务结果证据。
+2026-07-30 已完成一次 200 条冻结案例的主评测：意图准确率 40.0% → 90.0%，provider 成功率 99.41%，危险写入为 0；但歧义准确率 79.5%、槽位精度 52.2%、槽位召回 74.3%，没有全部达到目标。聚合指标、边界归因和代表性 bad cases 见 `docs/evaluation.md`。演示时应明确：提升来自“模型 + prompt taxonomy + 确定性边界归一化”的 Hybrid 路径，模型输出具有非确定性，真实模型路径依赖凭据，当前没有分布式熔断器，也没有线上业务结果证据。

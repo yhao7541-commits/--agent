@@ -9,7 +9,7 @@
 | 核心流程是什么 | 用户输入咨询或预约需求 → `OperationsAgent` 识别意图和槽位 → `ToolGateway` 调用知识库、排班、预约、记忆工具 → 写操作先返回确认请求 → trace/replay 记录过程。 |
 | 如何启动或查看演示 | 运行 `python -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload`，打开首页用户操作台 `http://127.0.0.1:8000`；运营控制台在 `/operations`，记忆管理在 `/memory`。 |
 | 如何评测 | 运行 `python -m harness.runners.run_all --smoke`，当前 smoke 数据集覆盖 186 条确定性用例，检查意图、槽位、确认拦截、RAG、记忆、安全策略和人工升级。 |
-| 已知限制 | 当前评测仍是 smoke 规模；记忆管理还不是完整 RBAC/审批队列/合规报表；旧 Web/chat 流程仍保留兼容入口，尚未完全切到新的 operations runtime。 |
+| 已知限制 | 200 条冻结 live 评测中，Hybrid 意图准确率已达 90.0%，但歧义准确率 79.5%、槽位精度 52.2%、槽位召回 74.3%，仍未全部达到目标；记忆管理也还不是完整 RBAC/审批队列/合规报表。 |
 
 Local Service Operations Agent 是一个面向本地生活服务门店的状态化 Agent 系统。项目基于 FastAPI、LangGraph、LangChain、FAISS、SQLite 和单一 Operations Agent 编排，实现了服务咨询、多轮预约、员工匹配、排班冲突处理、客户偏好记忆、基于 RAG 的政策问答、人工确认、Tool Gateway 受控工具调用、trace 回放和回归评测骨架。
 
@@ -29,9 +29,9 @@ Local Service Operations Agent 是一个面向本地生活服务门店的状态�
 
 运营运行时支持混合 LLM 决策：模型只返回经过 schema 校验的意图、槽位、置信度、歧义、风险标记、建议动作和决策摘要，这些字段都没有工具执行权；确定性 Tool Gateway 仍负责工具白名单、参数校验、权限、确认 token 和实际副作用。超时重试与 JSON/Schema 修复共用硬性的共享三次调用预算；三次内仍无法得到有效结果、超过总截止时间或置信度不足时进入规则回退。确认、拒绝和硬安全规则不依赖模型，其他结果通过 LangGraph 条件路由进入预约、咨询、记忆、问候、澄清或人工升级分支。
 
-当前可复现证据分为两类：`scripts/demo_decision_resilience.py` 提供不需要 API key 的确定性韧性演示；`harness.runners.run_decision_comparison` 提供需要显式配置凭据的可选的真实模型语义对比。2026-07-22 使用 `qwen-plus` 对冻结的 30 条 long-tail 案例完成了一次真实对比：25/25 个模型必需案例均成功返回结构化结果，fallback 为 0%。意图准确率由 rules 的 43.3% 提升到 hybrid 的 76.7%，歧义识别由 63.3% 提升到 83.3%，槽位召回由 0% 提升到 72.0%；但 hybrid 槽位精度只有 39.1%，仍有明显误提取 bad cases，因此不声明整体准确率提升，也不把下方 smoke 指标解释为 LLM 效果。
+当前可复现证据分为两类：`scripts/demo_decision_resilience.py` 提供不需要 API key 的确定性韧性演示；`harness.runners.run_decision_comparison` 提供需要显式配置凭据的真实模型语义对比。2026-07-30 使用 `qwen-plus` 对 `decision-long-tail-v2` 的 200 条冻结案例完成首个完整主评测：170 条语义案例中 169 条取得有效结构化 provider 结果，provider 成功率 99.41%，回退率 0.59%；另外 30 条确定性安全控制均未调用模型，6 条写入审计场景的危险写入为 0。
 
-该次真实运行的 hybrid p50 延迟为 1,849 ms，p95 为 3,276 ms；25 个模型案例共使用 19,377 input tokens 和 2,457 output tokens。由于没有配置输入/输出 token 单价，成本状态为 `pricing_unavailable`，不估算金额。详细口径与 bad cases 见 `docs/evaluation.md`。
+本次规则到 Hybrid 的意图准确率为 40.0% → 90.0%，达到 85% 目标；歧义准确率为 75.5% → 79.5%，仍未达到 85%；Hybrid 槽位精度/召回为 52.2%/74.3%，均未达到 75% 目标。45 次确定性意图边界命中中，有 19 次改写了模型原始意图。Hybrid p50/p95 延迟为 2,134/3,795 ms；共使用 164,821 input tokens 和 17,097 output tokens。成本因未配置单价保持 `pricing_unavailable`。这些结果说明意图边界升级有效，但不支持“整体准确率全面提升”的表述，详细 bad cases 见 `docs/evaluation.md`。
 
 ```text
 用户 -> LangGraph 运行时 -> 工具网关 -> 预约/知识库/记忆工具 -> Trace/评测
@@ -503,7 +503,7 @@ python scripts/check_mcp_rag.py --collection wellness_service_ops --query "late 
 ## 已知限制
 
 - 当前评估数据集是 186 条 smoke 用例规模，还不是最终生产级回归集。
-- 模型输出具有非确定性；当前真实模型证据仅来自 2026-07-22 的 30 条冻结案例对比，不代表线上业务结果，也不能证明所有槽位场景优于规则方案。
+- 模型输出具有非确定性；当前真实模型证据来自 2026-07-30 的 200 条冻结案例主评测，不代表线上业务结果，且歧义与槽位指标尚未全部达标。
 - 进程内保护没有分布式熔断器；多实例部署仍需共享状态、原子确认消费和写入幂等账本。
 - 记忆 store 已接入 SQLite 持久化和最小 `/memory` 管理 UI；还没有实现生产级 RBAC、审批队列分配和完整合规报表。
 - MCP 接入的 RAG 适配器已可用；`RAG_MCP_COLLECTION=wellness_service_ops` 时可以使用已灌入的本地生活服务业务资料，诊断脚本会显示命中的来源。

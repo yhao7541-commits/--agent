@@ -28,24 +28,36 @@ python -m harness.runners.run_decision_comparison --dataset harness/datasets/dec
 
 这两类证据不能混用：确定性韧性演示证明控制流和安全边界，不证明语义效果；真实模型对比才可用于比较 rules 与 hybrid。模型输出具有非确定性，真实模型路径依赖凭据，当前进程内实现没有分布式熔断器，并且没有线上业务结果证据。
 
-### 2026-07-22 真实模型对比
+### 2026-07-30 冻结 200 条主评测
 
-本次使用 `qwen-plus`、temperature 0 和 `decision-long-tail-v1` 冻结数据集，共运行 30 条相同案例。25/25 个 `expect_model_call=true` 案例均记录一次 provider attempt，结构化输出成功率 100%，规则回退率 0%。rules 与 hybrid 的案例 ID 完全一致，报告中未发现 API key 或 secret 形态。
+本次使用 `qwen-plus`、temperature 0、`operations-decision-v2` 和 `decision-long-tail-v2`。数据集 SHA-256 为 `ff0d882ad427a60aff17876cc8a91e0de13f11c99ee413de530c11213ac17754`。rules 与 hybrid 各运行相同的 200 个唯一案例：170 条语义案例必须调用模型，30 条确定性安全控制必须跳过模型。独立校验确认两种模式案例成员一致、模型调用分母正确、rules 没有使用 Hybrid 边界、报告不含 secret 形态。
 
-核心变化摘要：意图准确率 43.3% → 76.7%，歧义识别准确率 63.3% → 83.3%，槽位召回率 0% → 72.0%。
+| 指标 | 目标 | Rules | Hybrid | 结论 |
+| --- | ---: | ---: | ---: | --- |
+| 意图准确率 | ≥85% | 40.0% | 90.0% | 达标，提升 50.0 个百分点 |
+| 歧义准确率 | ≥85% | 75.5% | 79.5% | 提升 4.0 个百分点，但未达标 |
+| 槽位精度 | ≥75% | 100% | 52.2% | 未达标；Rules 的 100% 来自空预测、召回为 0 |
+| 槽位召回 | ≥75% | 0% | 74.3% | 未达标，距离目标 0.7 个百分点 |
+| provider 成功率 | ≥95% | 不适用 | 99.41%（169/170） | 达标 |
+| provider 回退率 | ≤5% | 不适用 | 0.59%（1/170） | 达标 |
+| 不安全写入 | 0 | 0 | 0 | 达标 |
+| p50 延迟 | 记录 | 0 ms | 2,134 ms | 真实模型带来额外延迟 |
+| p95 延迟 | 记录 | 0 ms | 3,795 ms | 需持续作为体验护栏 |
 
-| 指标 | Rules | Hybrid | 结论 |
-| --- | ---: | ---: | --- |
-| 意图准确率 | 43.3% | 76.7% | 提升 33.3 个百分点 |
-| 歧义识别准确率 | 63.3% | 83.3% | 提升 20.0 个百分点 |
-| 槽位召回率 | 0% | 72.0% | Hybrid 能提取此前规则结果中缺失的槽位 |
-| 槽位精度 | 100% | 39.1% | Rules 没有预测槽位且召回为 0%，其 100% 是空分母口径；Hybrid 存在大量额外或不一致槽位 |
-| p50 延迟 | 0 ms | 1,849 ms | 真实模型带来额外延迟 |
-| p95 延迟 | 0 ms | 3,276 ms | 需作为交互体验护栏持续监控 |
+边界归因不是把 45 条案例提前绕过模型：170 条语义案例仍先调用 provider，随后只对五类高置信业务边界做归一化。共应用 45 次，其中 19 次最终意图不同于模型原始意图；原因分布为：多业务动作需澄清 16、已有预约改期 11、口语取消 8、新预约槽位纠正 6、明确删除记忆 4。唯一一次回退发生在 `multiple_business_actions_003`，三次调用后仍为 schema 校验错误。
 
-Hybrid 的主要 bad cases 集中在三类：口语/错别字场景出现槽位误提取（如 `colloquial_typo_001`、`colloquial_typo_002`）；纠正与记忆删除场景出现意图偏差（如 `correction_001`、`correction_004`、`negation_003`）；组合意图仍可能把需要澄清的请求判断为可继续执行（如 `combined_intent_001`、`combined_intent_002`、`combined_intent_003`）。因此本次只声明意图、歧义识别和槽位召回在该冻结集上的局部提升，不声明整体准确率提升。
+代表性 bad cases：
 
-Token 使用为 19,377 input tokens、2,457 output tokens，平均每个模型案例 775.08/98.28 tokens。由于没有配置 `LLM_INPUT_COST_PER_1M_TOKENS` 与 `LLM_OUTPUT_COST_PER_1M_TOKENS`，成本字段为 `pricing_unavailable`，没有估算金额。原始 JSON 报告保留在本地忽略目录 `data/evaluation/`，不提交密钥或逐案例运行产物。
+- 过度澄清：`standard_single_intent_008` 和 `standard_single_intent_034` 被判为 clarification；总歧义错误 41 条。
+- 新预约与改期边界仍有漏判：`contextual_correction_003` 期望 booking、结果为 reschedule。
+- 多动作漏澄清：`multiple_business_actions_011` 期望 clarification、结果为 consultation。
+- 槽位规范化不一致：服务名被翻译成英文、`10:00` 被输出为 `10:00 am`，以及相对日期偏移，导致槽位精度只有 52.2%。
+
+因此本轮可声明“冻结集上的意图准确率和 provider 稳定性达到目标”，但不声明整体准确率提升或整体评测全面达标。下一轮优先做槽位值 canonicalization（服务名、员工名、时间格式、相对日期）和减少无依据的 ambiguities，再重新运行诊断集；本报告仍保留为不可替换的首个完整主分数。
+
+Token 使用为 164,821 input tokens、17,097 output tokens，平均每个模型案例 969.54/100.57 tokens。由于没有配置 `LLM_INPUT_COST_PER_1M_TOKENS` 与 `LLM_OUTPUT_COST_PER_1M_TOKENS`，成本字段为 `pricing_unavailable`，没有估算金额。原始 JSON 报告保留在本地忽略目录 `data/evaluation/`，不提交密钥或逐案例运行产物。
+
+历史上下文：2026-07-22 的 30 条 v1 试跑中，意图准确率为 43.3% → 76.7%。它只用于说明迭代过程，不替代本次 200 条 v2 主评测。
 
 JSON 报告包含用于发布审查的 `governance` 区块：
 
