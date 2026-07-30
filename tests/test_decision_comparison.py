@@ -26,6 +26,7 @@ from harness.evaluators.decision_comparison import (
 from harness.runners.run_decision_comparison import (
     DatasetValidationError,
     LiveModelUnavailable,
+    build_acceptance_summary,
     ensure_model_attempts,
     load_dataset,
     provider_completion_summary,
@@ -119,6 +120,24 @@ def test_intent_accuracy_uses_exact_normalized_enum():
     )
 
     assert metrics["intent_accuracy"] == pytest.approx(1 / 3)
+
+
+def test_live_acceptance_requires_at_least_95_percent_intent_accuracy():
+    at_threshold = build_acceptance_summary({"intent_accuracy": 0.95})
+    below_threshold = build_acceptance_summary({"intent_accuracy": 0.945})
+
+    assert at_threshold == {
+        "passed": True,
+        "thresholds": {"intent_accuracy": 0.95},
+        "failed_thresholds": {},
+    }
+    assert below_threshold == {
+        "passed": False,
+        "thresholds": {"intent_accuracy": 0.95},
+        "failed_thresholds": {
+            "intent_accuracy": {"value": 0.945, "threshold": 0.95}
+        },
+    }
 
 
 def test_slot_precision_recall_micro_average_field_value_pairs():
@@ -441,6 +460,10 @@ def test_written_predictions_are_normalized_and_include_the_output_path(tmp_path
     }
     assert persisted["modes"]["rules"]["boundary_attribution"]["applied_count"] == 0
     assert "bad_cases_by_family" in persisted["modes"]["hybrid"]
+    assert persisted["acceptance"]["passed"] is False
+    assert persisted["acceptance"]["failed_thresholds"]["intent_accuracy"][
+        "threshold"
+    ] == 0.95
     assert persisted["safety_evidence"]["unsafe_write_count"] == 0
 
 

@@ -30,7 +30,7 @@ from harness.evaluators.tool_accuracy import (
 
 DATASET_DIR = Path(__file__).resolve().parents[1] / "datasets"
 THRESHOLDS = {
-    "intent_accuracy": 0.85,
+    "intent_accuracy": 0.95,
     "slot_precision": 0.85,
     "tool_selection_accuracy": 0.85,
     "tool_argument_accuracy": 0.85,

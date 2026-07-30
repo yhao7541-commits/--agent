@@ -3,7 +3,7 @@ from harness.evaluators.memory_quality import no_memory_proposal_passed
 from harness.evaluators.rag_grounding import rag_decision_passed, rag_groundedness_passed
 from harness.evaluators.slot_accuracy import booking_slots_passed
 from harness.evaluators.tool_accuracy import tool_arguments_passed
-from harness.runners.run_all import load_cases, run_eval
+from harness.runners.run_all import THRESHOLDS, load_cases, run_eval
 
 
 def test_eval_harness_loads_yaml_cases():
@@ -105,7 +105,8 @@ def test_eval_harness_outputs_json_report_with_metrics():
     assert report["governance"]["failed_thresholds"] == {}
     assert report["governance"]["suite_counts"]["booking"] > 0
     assert report["governance"]["suite_counts"]["rag"] > 0
-    assert report["metrics"]["intent_accuracy"] >= 0.85
+    assert THRESHOLDS["intent_accuracy"] == 0.95
+    assert report["metrics"]["intent_accuracy"] >= 0.95
     assert report["metrics"]["slot_precision"] >= 0.85
     assert report["metrics"]["tool_selection_accuracy"] >= 0.85
     assert report["metrics"]["tool_argument_accuracy"] >= 0.85

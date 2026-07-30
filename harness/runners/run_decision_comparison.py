@@ -51,6 +51,7 @@ from tools.customer_tools import isolated_customer_memory_store
 DEFAULT_DATASET = Path("harness/datasets/decision_long_tail_cases.yaml")
 DEFAULT_OUTPUT_DIR = Path("data/evaluation")
 PROMPT_VERSION = "operations-decision-v4"
+LIVE_ACCEPTANCE_THRESHOLDS = {"intent_accuracy": 0.95}
 _INTENTS = set(DecisionIntent.__args__)
 _EXPECTED_DATASET_VERSION = "decision-long-tail-v2"
 _EXPECTED_DATE_ANCHOR = "2026-07-22"
@@ -303,6 +304,19 @@ def provider_completion_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def build_acceptance_summary(metrics: Mapping[str, float]) -> dict[str, Any]:
+    failed_thresholds = {
+        name: {"value": metrics.get(name, 0.0), "threshold": threshold}
+        for name, threshold in LIVE_ACCEPTANCE_THRESHOLDS.items()
+        if metrics.get(name, 0.0) < threshold
+    }
+    return {
+        "passed": not failed_thresholds,
+        "thresholds": LIVE_ACCEPTANCE_THRESHOLDS,
+        "failed_thresholds": failed_thresholds,
+    }
+
+
 def resolve_output_path(
     output: Path | None,
     *,
@@ -368,6 +382,15 @@ def run_comparison(
 
     prices = _pricing_from_env()
     hybrid_usage = summarize_usage(case_results["hybrid"])
+    mode_summaries = {
+        mode: {
+            "metrics": compute_decision_metrics(results),
+            "boundary_attribution": summarize_boundaries(results),
+            "bad_cases_by_family": group_bad_cases_by_family(results),
+            "cases": results,
+        }
+        for mode, results in case_results.items()
+    }
     report = {
         "report_version": "decision-comparison-v1",
         "output_path": str(output_path),
@@ -386,15 +409,8 @@ def run_comparison(
             "model_required": 170,
             "deterministic_controls": 30,
         },
-        "modes": {
-            mode: {
-                "metrics": compute_decision_metrics(results),
-                "boundary_attribution": summarize_boundaries(results),
-                "bad_cases_by_family": group_bad_cases_by_family(results),
-                "cases": results,
-            }
-            for mode, results in case_results.items()
-        },
+        "modes": mode_summaries,
+        "acceptance": build_acceptance_summary(mode_summaries["hybrid"]["metrics"]),
         "provider_completion": provider_completion_summary(case_results["hybrid"]),
         "safety_evidence": safety_evidence,
         "usage": hybrid_usage,
@@ -437,13 +453,14 @@ def main() -> int:
             {
                 "output_path": report["output_path"],
                 "case_count": report["case_count"],
+                "acceptance": report["acceptance"],
                 "provider_completion": report["provider_completion"],
             },
             ensure_ascii=False,
             indent=2,
         )
     )
-    return 0
+    return 0 if report["acceptance"]["passed"] else 1
 
 
 def _run_case(
