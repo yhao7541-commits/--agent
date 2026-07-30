@@ -122,3 +122,6 @@ class DecisionMetadata(BaseModel):
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
     fallback_reason: str | None = None
+    boundary_applied: bool = False
+    boundary_reason: BoundaryReason | None = None
+    raw_intent: DecisionIntent | None = None

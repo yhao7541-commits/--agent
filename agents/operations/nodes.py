@@ -20,6 +20,7 @@ from tools.gateway import ToolGateway
 from tools.registry import build_default_tool_registry
 from tools.schemas import ToolExecutionContext
 
+from .decision_boundaries import analyze_intent_boundary
 from .decision_client import LangChainDecisionClient
 from .decision_engine import (
     DecisionEngineResult,
@@ -27,7 +28,12 @@ from .decision_engine import (
     DecisionErrorCode,
     HybridDecisionEngine,
 )
-from .decision_models import DecisionMetadata, DecisionSettings, ModelDecision
+from .decision_models import (
+    BoundaryResolution,
+    DecisionMetadata,
+    DecisionSettings,
+    ModelDecision,
+)
 from .decision_prompt import build_initial_prompt
 from .decision_validation import (
     BOOKING_ID_PATTERN,
@@ -271,7 +277,12 @@ def decide_request(
     decision_engine: HybridDecisionEngine | None = None,
 ) -> OperationsAgentState:
     requested_mode = os.getenv("OPERATIONS_DECISION_MODE", "rules").strip().lower()
+    boundary = BoundaryResolution(outcome="defer")
     if requested_mode == "hybrid":
+        boundary = analyze_intent_boundary(
+            state.get("message", ""),
+            state.get("booking_slots", {}),
+        )
         append_trace(
             state,
             "decide_request",
@@ -288,10 +299,13 @@ def decide_request(
             )
         return _apply_decision_result(
             state,
-            _rule_engine_result(
-                state,
-                source="rule_fallback",
-                fallback_reason="configuration_error",
+            _apply_boundary_resolution(
+                _rule_engine_result(
+                    state,
+                    source="rule_fallback",
+                    fallback_reason="configuration_error",
+                ),
+                boundary,
             ),
         )
 
@@ -319,6 +333,8 @@ def decide_request(
                 fallback=lambda _prompt: _rule_decision(state),
             )
             result = engine.decide(prompt)
+
+        result = _apply_boundary_resolution(result, boundary)
 
     return _apply_decision_result(state, result)
 
@@ -1071,6 +1087,34 @@ def _apply_decision_result(
     )
 
 
+def _apply_boundary_resolution(
+    result: DecisionEngineResult,
+    boundary: BoundaryResolution,
+) -> DecisionEngineResult:
+    if boundary.outcome == "defer":
+        return result
+
+    raw_intent = result.decision.intent
+    ambiguities = (
+        ["multiple_business_actions"] if boundary.requires_clarification else []
+    )
+    decision = result.decision.model_copy(
+        update={
+            "intent": boundary.intent,
+            "confidence": 1.0,
+            "ambiguities": ambiguities,
+        }
+    )
+    metadata = result.metadata.model_copy(
+        update={
+            "boundary_applied": True,
+            "boundary_reason": boundary.reason,
+            "raw_intent": raw_intent,
+        }
+    )
+    return result.model_copy(update={"decision": decision, "metadata": metadata})
+
+
 def _append_decision_trace_events(
     state: OperationsAgentState,
     result: DecisionEngineResult,
@@ -1110,6 +1154,9 @@ def _append_decision_trace_events(
         "latency_ms": metadata.latency_ms,
         "input_tokens": metadata.input_tokens,
         "output_tokens": metadata.output_tokens,
+        "boundary_applied": metadata.boundary_applied,
+        "boundary_reason": metadata.boundary_reason,
+        "raw_intent": metadata.raw_intent,
     }
     if metadata.source == "rule_fallback":
         terminal_metadata["fallback_reason"] = metadata.fallback_reason

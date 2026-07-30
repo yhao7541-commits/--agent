@@ -125,6 +125,9 @@ def test_operations_chat_always_returns_typed_decision_object(
         "latency_ms": 0,
         "input_tokens": None,
         "output_tokens": None,
+        "boundary_applied": False,
+        "boundary_reason": None,
+        "raw_intent": None,
     }
 
 
@@ -147,6 +150,9 @@ def test_operations_chat_maps_only_safe_system_owned_decision_metadata(
                 latency_ms=1830,
                 input_tokens=420,
                 output_tokens=110,
+                boundary_applied=True,
+                boundary_reason="new_booking_correction",
+                raw_intent="reschedule",
             ).model_dump(),
             "raw_prompt": "SECRET_PROMPT",
             "raw_output": "SECRET_OUTPUT",
@@ -170,6 +176,9 @@ def test_operations_chat_maps_only_safe_system_owned_decision_metadata(
         "latency_ms": 1830,
         "input_tokens": 420,
         "output_tokens": 110,
+        "boundary_applied": True,
+        "boundary_reason": "new_booking_correction",
+        "raw_intent": "reschedule",
     }
     serialized = json.dumps(body, ensure_ascii=False)
     assert "SECRET_PROMPT" not in serialized

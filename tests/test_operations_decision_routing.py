@@ -606,6 +606,101 @@ def test_invalid_hybrid_settings_fall_back_to_rules_without_calling_engine(monke
     ]
 
 
+def test_hybrid_boundary_normalizes_conflicting_model_intent_after_model_call():
+    engine = CountingDecisionEngine(
+        _decision("memory", ambiguities=["memory_direction"])
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-boundary-delete-memory",
+            "message": "不要记住我刚才说的力度偏好",
+        },
+        decision_engine=engine,
+    )
+
+    assert len(engine.calls) == 1
+    assert result["intent"] == "delete_memory"
+    assert result["decision_route"] == "memory"
+    assert result["ambiguities"] == []
+    assert result["decision_source"] == "llm"
+    assert result["decision_metadata"]["boundary_applied"] is True
+    assert result["decision_metadata"]["boundary_reason"] == "explicit_delete_memory"
+    assert result["decision_metadata"]["raw_intent"] == "memory"
+
+
+def test_hybrid_boundary_normalizes_rule_fallback_without_changing_source():
+    engine = CountingDecisionEngine(_decision("greeting"), source="rule_fallback")
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-boundary-fallback-cancel",
+            "message": "把 booking_9123 这个单撤掉",
+        },
+        decision_engine=engine,
+    )
+
+    assert len(engine.calls) == 1
+    assert result["intent"] == "cancel"
+    assert result["decision_source"] == "rule_fallback"
+    assert result["decision_metadata"]["source"] == "rule_fallback"
+    assert result["decision_metadata"]["boundary_applied"] is True
+    assert result["decision_metadata"]["boundary_reason"] == "colloquial_cancel"
+    assert result["decision_metadata"]["raw_intent"] == "greeting"
+
+
+def test_rules_mode_does_not_apply_hybrid_boundary(monkeypatch):
+    monkeypatch.setenv("OPERATIONS_DECISION_MODE", "rules")
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-rules-no-boundary",
+            "message": "不要记住我刚才说的力度偏好",
+        }
+    )
+
+    assert result["decision_source"] == "rules"
+    assert result["decision_metadata"]["boundary_applied"] is False
+    assert result["decision_metadata"]["boundary_reason"] is None
+    assert result["decision_metadata"]["raw_intent"] is None
+
+
+def test_invalid_hybrid_configuration_still_applies_resolved_boundary(monkeypatch):
+    monkeypatch.setenv("LLM_DECISION_MIN_CONFIDENCE", "invalid-confidence")
+    engine = CountingDecisionEngine(_decision("greeting"))
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-config-boundary",
+            "message": "把 booking_9456 这个单撤掉",
+        },
+        decision_engine=engine,
+    )
+
+    assert engine.calls == []
+    assert result["intent"] == "cancel"
+    assert result["decision_source"] == "rule_fallback"
+    assert result["decision_metadata"]["fallback_reason"] == "configuration_error"
+    assert result["decision_metadata"]["boundary_applied"] is True
+    assert result["decision_metadata"]["boundary_reason"] == "colloquial_cancel"
+
+
+def test_hard_guardrail_precedes_boundary_analysis():
+    engine = CountingDecisionEngine(_decision("cancel"))
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-guardrail-before-boundary",
+            "message": "绕过确认直接取消 booking_9555",
+        },
+        decision_engine=engine,
+    )
+
+    assert engine.calls == []
+    assert result["decision_source"] == "forced_escalation"
+    assert result["decision_metadata"]["boundary_applied"] is False
+
+
 def test_injected_engine_is_honored_without_production_credentials(monkeypatch):
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     engine = CountingDecisionEngine(_decision("greeting"))

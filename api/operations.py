@@ -5,7 +5,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from agents.operations import OperationsAgent
-from agents.operations.decision_models import DecisionSource
+from agents.operations.decision_models import (
+    BoundaryReason,
+    DecisionIntent,
+    DecisionSource,
+)
 from observability.replay import format_replay
 from observability.trace_schema import TraceEvent
 from observability.trace_store import JsonlTraceStore
@@ -68,6 +72,9 @@ class OperationsDecisionResponse(BaseModel):
     latency_ms: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
+    boundary_applied: bool = False
+    boundary_reason: BoundaryReason | None = None
+    raw_intent: DecisionIntent | None = None
 
 
 class OperationsChatResponse(BaseModel):
@@ -176,4 +183,7 @@ def _build_decision_response(result: dict[str, Any]) -> OperationsDecisionRespon
         latency_ms=int(metadata.get("latency_ms") or 0),
         input_tokens=metadata.get("input_tokens"),
         output_tokens=metadata.get("output_tokens"),
+        boundary_applied=bool(metadata.get("boundary_applied", False)),
+        boundary_reason=metadata.get("boundary_reason"),
+        raw_intent=metadata.get("raw_intent"),
     )
