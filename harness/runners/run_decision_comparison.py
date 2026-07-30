@@ -50,7 +50,7 @@ from tools.customer_tools import isolated_customer_memory_store
 
 DEFAULT_DATASET = Path("harness/datasets/decision_long_tail_cases.yaml")
 DEFAULT_OUTPUT_DIR = Path("data/evaluation")
-PROMPT_VERSION = "operations-decision-v2"
+PROMPT_VERSION = "operations-decision-v3"
 _INTENTS = set(DecisionIntent.__args__)
 _EXPECTED_DATASET_VERSION = "decision-long-tail-v2"
 _EXPECTED_DATE_ANCHOR = "2026-07-22"
@@ -545,8 +545,7 @@ def _normalized_case_result(case: dict[str, Any], result: Mapping[str, Any]) -> 
         "prediction": {
             "intent": normalize_intent(result.get("intent")),
             "slots": normalize_slots(extracted_slots),
-            "requires_clarification": bool(result.get("ambiguities"))
-            or result.get("decision_route") == "clarification",
+            "requires_clarification": result.get("decision_route") == "clarification",
             "valid_structured_output": valid_structured_output,
         },
         "decision_metadata": {

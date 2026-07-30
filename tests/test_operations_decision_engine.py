@@ -123,6 +123,12 @@ def test_initial_prompt_defines_mutually_exclusive_intent_boundaries():
     assert "requires_clarification is true, intent must be clarification" in prompt
     assert "Do not treat a proposed-slot correction as reschedule without" in prompt
     assert "Colloquial removal or withdrawal of an identified booking is cancel" in prompt
+    assert "Ordinary missing booking slots do not make the intent ambiguous" in prompt
+    assert "Extract only slots introduced or corrected in the current message" in prompt
+    assert "Do not copy unchanged accepted context into extracted_slots" in prompt
+    assert "YYYY-MM-DD" in prompt
+    assert "HH:MM" in prompt
+    assert "canonical Chinese service name" in prompt
 
 
 def test_prompt_taxonomy_does_not_copy_frozen_evaluation_messages():

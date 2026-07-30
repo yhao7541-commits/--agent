@@ -22,6 +22,7 @@ def _decision(
     intent: str,
     *,
     confidence: float = 0.9,
+    extracted_slots: dict | None = None,
     ambiguities: list[str] | None = None,
     risk_flags: list[str] | None = None,
     suggested_action: str = "route_deterministically",
@@ -29,7 +30,7 @@ def _decision(
     return ModelDecision(
         intent=intent,
         confidence=confidence,
-        extracted_slots={},
+        extracted_slots=extracted_slots or {},
         ambiguities=ambiguities or [],
         risk_flags=risk_flags or [],
         suggested_action=suggested_action,
@@ -627,6 +628,111 @@ def test_hybrid_boundary_normalizes_conflicting_model_intent_after_model_call():
     assert result["decision_metadata"]["boundary_applied"] is True
     assert result["decision_metadata"]["boundary_reason"] == "explicit_delete_memory"
     assert result["decision_metadata"]["raw_intent"] == "memory"
+
+
+def test_hybrid_slot_normalization_keeps_only_current_turn_delta():
+    engine = CountingDecisionEngine(
+        _decision(
+            "booking",
+            extracted_slots={
+                "service_type": "shoulder-neck relaxation",
+                "date": "2099-01-01",
+                "time_window": "4:00 pm",
+            },
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-slot-delta",
+            "message": "不对，改到下午4点",
+            "booking_slots": {
+                "service_type": "肩颈放松",
+                "date": "2099-01-01",
+                "time_window": "15:00",
+            },
+        },
+        decision_engine=engine,
+    )
+
+    assert result["model_decision"]["extracted_slots"] == {
+        "time_window": "16:00"
+    }
+
+
+def test_hybrid_slot_normalization_canonicalizes_explicit_booking_values():
+    engine = CountingDecisionEngine(
+        _decision(
+            "booking",
+            extracted_slots={
+                "service_type": "foot massage",
+                "date": "2099-01-02",
+                "time_window": "10:00 am",
+            },
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-slot-canonical",
+            "message": "服务项目：足疗 日期：2099-01-02 时间：10:00",
+        },
+        decision_engine=engine,
+    )
+
+    assert result["model_decision"]["extracted_slots"] == {
+        "service_type": "足疗",
+        "date": "2099-01-02",
+        "time_window": "10:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_time"),
+    [
+        ("预约2099年1月2日下午三点的肩颈放松", "15:00"),
+        ("预约2099年1月2日上午十一点的推拿", "11:00"),
+        ("预约2099年1月2日中午十二点的全身按摩", "12:00"),
+        ("booking_2103 往后挪到2099年1月2日晚七点", "19:00"),
+    ],
+)
+def test_hybrid_slot_normalization_prefers_explicit_chinese_time(
+    message: str,
+    expected_time: str,
+):
+    engine = CountingDecisionEngine(
+        _decision(
+            "booking",
+            extracted_slots={"time_window": "12:00-18:00"},
+        )
+    )
+
+    result = run_operations_turn(
+        {"conversation_id": "conv-chinese-time", "message": message},
+        decision_engine=engine,
+    )
+
+    assert result["model_decision"]["extracted_slots"]["time_window"] == expected_time
+
+
+def test_hybrid_nonbooking_decision_drops_booking_slot_candidates():
+    engine = CountingDecisionEngine(
+        _decision(
+            "consultation",
+            extracted_slots={"service_type": "按摩", "special_requests": "quiet room"},
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-consultation-no-slots",
+            "message": "按摩多少钱？",
+        },
+        decision_engine=engine,
+    )
+
+    assert result["intent"] == "consultation"
+    assert result["model_decision"]["extracted_slots"] == {}
 
 
 def test_hybrid_boundary_normalizes_rule_fallback_without_changing_source():

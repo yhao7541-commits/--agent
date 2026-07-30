@@ -850,6 +850,42 @@ def test_forced_escalation_preserves_valid_provider_output_for_metrics():
     assert normalized["prediction"]["valid_structured_output"] is True
 
 
+def test_case_ambiguity_metric_uses_decision_route_not_slot_validation_issues():
+    normalized = _normalized_case_result(
+        {
+            "id": "booking-slot-follow-up",
+            "family": "standard_single_intent",
+            "expect_model_call": True,
+            "expected": {
+                "intent": "booking",
+                "requires_clarification": False,
+                "slots": {},
+            },
+        },
+        {
+            "intent": "booking",
+            "decision_route": "booking",
+            "ambiguities": ["date"],
+            "model_decision": {
+                "intent": "booking",
+                "confidence": 0.9,
+                "extracted_slots": {},
+                "ambiguities": [],
+                "risk_flags": [],
+                "suggested_action": "collect_slots",
+                "decision_summary": "Booking intent with a missing date.",
+            },
+            "decision_metadata": {
+                "source": "llm",
+                "attempt_count": 1,
+                "fallback_reason": None,
+            },
+        },
+    )
+
+    assert normalized["prediction"]["requires_clarification"] is False
+
+
 def test_real_case_runner_closes_temp_database_and_restores_store(tmp_path, monkeypatch):
     reset_customer_memory_store(":memory:")
     original_store = get_customer_memory_store()

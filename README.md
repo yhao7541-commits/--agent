@@ -9,7 +9,7 @@
 | 核心流程是什么 | 用户输入咨询或预约需求 → `OperationsAgent` 识别意图和槽位 → `ToolGateway` 调用知识库、排班、预约、记忆工具 → 写操作先返回确认请求 → trace/replay 记录过程。 |
 | 如何启动或查看演示 | 运行 `python -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload`，打开首页用户操作台 `http://127.0.0.1:8000`；运营控制台在 `/operations`，记忆管理在 `/memory`。 |
 | 如何评测 | 运行 `python -m harness.runners.run_all --smoke`，当前 smoke 数据集覆盖 186 条确定性用例，检查意图、槽位、确认拦截、RAG、记忆、安全策略和人工升级。 |
-| 已知限制 | 200 条冻结 live 评测中，Hybrid 意图准确率已达 90.0%，但歧义准确率 79.5%、槽位精度 52.2%、槽位召回 74.3%，仍未全部达到目标；记忆管理也还不是完整 RBAC/审批队列/合规报表。 |
+| 已知限制 | 200 条冻结集的优化后 live 诊断中，Hybrid 意图/歧义/槽位精度/召回为 86.0%/89.5%/77.0%/93.8%，均达到当前门槛，但结果仍非线上业务证据；记忆管理也还不是完整 RBAC/审批队列/合规报表。 |
 
 Local Service Operations Agent 是一个面向本地生活服务门店的状态化 Agent 系统。项目基于 FastAPI、LangGraph、LangChain、FAISS、SQLite 和单一 Operations Agent 编排，实现了服务咨询、多轮预约、员工匹配、排班冲突处理、客户偏好记忆、基于 RAG 的政策问答、人工确认、Tool Gateway 受控工具调用、trace 回放和回归评测骨架。
 
@@ -32,6 +32,8 @@ Local Service Operations Agent 是一个面向本地生活服务门店的状态�
 当前可复现证据分为两类：`scripts/demo_decision_resilience.py` 提供不需要 API key 的确定性韧性演示；`harness.runners.run_decision_comparison` 提供需要显式配置凭据的真实模型语义对比。2026-07-30 使用 `qwen-plus` 对 `decision-long-tail-v2` 的 200 条冻结案例完成首个完整主评测：170 条语义案例中 169 条取得有效结构化 provider 结果，provider 成功率 99.41%，回退率 0.59%；另外 30 条确定性安全控制均未调用模型，6 条写入审计场景的危险写入为 0。
 
 本次规则到 Hybrid 的意图准确率为 40.0% → 90.0%，达到 85% 目标；歧义准确率为 75.5% → 79.5%，仍未达到 85%；Hybrid 槽位精度/召回为 52.2%/74.3%，均未达到 75% 目标。45 次确定性意图边界命中中，有 19 次改写了模型原始意图。Hybrid p50/p95 延迟为 2,134/3,795 ms；共使用 164,821 input tokens 和 17,097 output tokens。成本因未配置单价保持 `pricing_unavailable`。这些结果说明意图边界升级有效，但不支持“整体准确率全面提升”的表述，详细 bad cases 见 `docs/evaluation.md`。
+
+随后在不修改冻结集和 Tool Gateway 安全边界的前提下，增加本轮槽位增量约束、服务/日期/时间 canonicalization、非预约意图槽位清理，并修正“最终缺槽”污染意图歧义指标的评测口径。独立优化后诊断得到：意图 86.0%、歧义 89.5%、槽位精度 77.0%、槽位召回 93.8%，provider 成功率 100%、回退率 0、不安全写入 0，四项语义指标均达到当前门槛。首个完整主评测仍作为不可替换基线保留，优化后结果只作为后续诊断证据。
 
 ```text
 用户 -> LangGraph 运行时 -> 工具网关 -> 预约/知识库/记忆工具 -> Trace/评测
@@ -503,7 +505,7 @@ python scripts/check_mcp_rag.py --collection wellness_service_ops --query "late 
 ## 已知限制
 
 - 当前评估数据集是 186 条 smoke 用例规模，还不是最终生产级回归集。
-- 模型输出具有非确定性；当前真实模型证据来自 2026-07-30 的 200 条冻结案例主评测，不代表线上业务结果，且歧义与槽位指标尚未全部达标。
+- 模型输出具有非确定性；2026-07-30 的 200 条冻结案例优化后诊断已达到当前语义门槛，但仍不代表线上业务结果，首个完整主评测中的未达标结果继续保留。
 - 进程内保护没有分布式熔断器；多实例部署仍需共享状态、原子确认消费和写入幂等账本。
 - 记忆 store 已接入 SQLite 持久化和最小 `/memory` 管理 UI；还没有实现生产级 RBAC、审批队列分配和完整合规报表。
 - MCP 接入的 RAG 适配器已可用；`RAG_MCP_COLLECTION=wellness_service_ops` 时可以使用已灌入的本地生活服务业务资料，诊断脚本会显示命中的来源。

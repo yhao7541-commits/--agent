@@ -30,6 +30,7 @@ from .decision_engine import (
     HybridDecisionEngine,
 )
 from .decision_models import (
+    BookingSlotCandidates,
     BoundaryResolution,
     DecisionMetadata,
     DecisionSettings,
@@ -336,6 +337,7 @@ def decide_request(
             result = engine.decide(prompt)
 
         result = _apply_boundary_resolution(result, boundary)
+        result = _normalize_hybrid_decision_slots(result, state)
 
     return _apply_decision_result(state, result)
 
@@ -1046,6 +1048,9 @@ def _apply_decision_result(
 ) -> OperationsAgentState:
     decision = result.decision
     decision_data = decision.model_dump()
+    decision_data["extracted_slots"] = decision.extracted_slots.model_dump(
+        exclude_none=True
+    )
     metadata = result.metadata.model_dump()
     errors = [error.model_dump() for error in result.errors]
     sanitized_risk_flags = _sanitize_risk_flags(decision.risk_flags)
@@ -1129,6 +1134,114 @@ def _apply_boundary_resolution(
         }
     )
     return result.model_copy(update={"decision": decision, "metadata": metadata})
+
+
+_NON_BOOKING_SLOT_INTENTS = {
+    "consultation",
+    "memory",
+    "delete_memory",
+    "greeting",
+    "escalation",
+    "unknown",
+}
+_CANONICAL_SERVICES = {
+    "按摩",
+    "推拿",
+    "肩颈放松",
+    "足疗",
+    "精油按摩",
+    "全身按摩",
+}
+_SERVICE_ALIASES = {
+    "massage": "按摩",
+    "tuina": "推拿",
+    "shoulder-neck relaxation": "肩颈放松",
+    "shoulder and neck massage": "肩颈放松",
+    "shoulder-neck massage": "肩颈放松",
+    "foot massage": "足疗",
+    "foot therapy": "足疗",
+    "aromatherapy massage": "精油按摩",
+    "oil massage": "精油按摩",
+    "full-body massage": "全身按摩",
+    "full body massage": "全身按摩",
+    "肩颈按摩": "肩颈放松",
+}
+
+
+def _normalize_hybrid_decision_slots(
+    result: DecisionEngineResult,
+    state: OperationsAgentState,
+) -> DecisionEngineResult:
+    decision = result.decision
+    if decision.intent in _NON_BOOKING_SLOT_INTENTS:
+        slots: dict[str, Any] = {}
+    else:
+        message = state.get("message", "")
+        raw_model_slots = decision.extracted_slots.model_dump(exclude_none=True)
+        model_slots = _canonicalize_decision_slot_values(raw_model_slots)
+        model_slots, model_issues = _normalize_slot_candidates(
+            model_slots,
+            source="model",
+        )
+        invalid_model_fields = {issue["field"] for issue in model_issues}
+        slots = {
+            field: value
+            for field, value in model_slots.items()
+            if field not in invalid_model_fields
+        }
+
+        user_slots, user_issues = _normalize_slot_candidates(
+            _extract_user_booking_slots(message),
+            source="user",
+        )
+        invalid_user_fields = {issue["field"] for issue in user_issues}
+        explicit_user_slots = {
+            field: value
+            for field, value in user_slots.items()
+            if field not in invalid_user_fields
+        }
+
+        accepted_slots = _canonicalize_decision_slot_values(
+            state.get("booking_slots", {})
+        )
+        for field, value in tuple(slots.items()):
+            if (
+                field not in explicit_user_slots
+                and accepted_slots.get(field) == value
+            ):
+                slots.pop(field)
+        slots.update(explicit_user_slots)
+
+        if (
+            "preferred_staff" in slots
+            and slots["preferred_staff"] not in KNOWN_STAFF_NAMES
+        ):
+            slots.pop("preferred_staff")
+
+    normalized_decision = decision.model_copy(
+        update={
+            "extracted_slots": BookingSlotCandidates(**slots),
+        }
+    )
+    return result.model_copy(update={"decision": normalized_decision})
+
+
+def _canonicalize_decision_slot_values(slots: Any) -> dict[str, Any]:
+    if not isinstance(slots, dict):
+        return {}
+    normalized = {
+        field: value
+        for field, value in slots.items()
+        if value not in (None, "")
+    }
+    service = normalized.get("service_type")
+    if isinstance(service, str):
+        canonical_service = _SERVICE_ALIASES.get(service.strip().lower(), service.strip())
+        normalized["service_type"] = canonical_service
+    booking_id = normalized.get("booking_id")
+    if isinstance(booking_id, str) and booking_id.isdigit():
+        normalized["booking_id"] = f"booking_{booking_id}"
+    return normalized
 
 
 def _append_decision_trace_events(
@@ -1315,7 +1428,7 @@ def _normalize_slot_candidates(
         )
 
     service = normalized.get("service_type")
-    if service is not None and service not in {"按摩", "推拿", "肩颈放松"}:
+    if service is not None and service not in _CANONICAL_SERVICES:
         add_issue("service_type", "ambiguity", "invalid_service_type")
 
     raw_date = normalized.get("date")
@@ -1352,14 +1465,28 @@ def _normalize_slot_candidates(
 
 
 def _normalize_booking_time_candidate(value: str) -> str | None:
+    meridiem_match = re.fullmatch(
+        r"\s*(\d{1,2}):([0-5]\d)\s*(am|pm)\s*",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if meridiem_match:
+        hour = int(meridiem_match.group(1))
+        if not 1 <= hour <= 12:
+            return None
+        if meridiem_match.group(3).lower() == "pm" and hour != 12:
+            hour += 12
+        elif meridiem_match.group(3).lower() == "am" and hour == 12:
+            hour = 0
+        return f"{hour:02d}:{meridiem_match.group(2)}"
     time_match = _select_time_match(value)
     if time_match:
         return _normalize_time_match(time_match)
     if value == "上午":
         return "09:00-12:00"
-    if value == "下午":
+    if value in {"下午", "中午"}:
         return "12:00-18:00"
-    if value == "晚上":
+    if value in {"晚上", "晚"}:
         return "18:00-21:00"
     if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
         return value
@@ -1381,7 +1508,7 @@ def _extract_user_booking_slots(message: str) -> dict[str, Any]:
     labeled_service = re.search(r"服务项目[：:]\s*([^\s，。；;]+)", message)
     natural_service = re.search(
         rf"{BOOKING_CREATE_MARKER_PATTERN.pattern}\s*"
-        r"([\u4e00-\u9fff]{0,10}(?:肩颈放松|按摩|推拿))",
+        r"([\u4e00-\u9fff]{0,10}(?:肩颈放松|肩颈按摩|精油按摩|全身按摩|足疗|按摩|推拿))",
         message,
     )
     if labeled_service:
@@ -1390,6 +1517,12 @@ def _extract_user_booking_slots(message: str) -> dict[str, Any]:
         slots["service_type"] = _canonical_natural_service(natural_service.group(1))
     elif "肩颈" in message:
         slots["service_type"] = "肩颈放松"
+    elif "精油按摩" in message:
+        slots["service_type"] = "精油按摩"
+    elif "全身按摩" in message:
+        slots["service_type"] = "全身按摩"
+    elif "足疗" in message:
+        slots["service_type"] = "足疗"
     elif "推拿" in message:
         slots["service_type"] = "推拿"
     elif "按摩" in message:
@@ -1413,7 +1546,7 @@ def _extract_user_booking_slots(message: str) -> dict[str, Any]:
         slots["time_window"] = _normalize_time_match(time_match)
     elif "上午" in message:
         slots["time_window"] = "09:00-12:00"
-    elif "下午" in message:
+    elif "下午" in message or "中午" in message:
         slots["time_window"] = "12:00-18:00"
     elif "晚上" in message:
         slots["time_window"] = "18:00-21:00"
@@ -1436,6 +1569,13 @@ def _extract_user_booking_slots(message: str) -> dict[str, Any]:
         staff_match = re.search(r"([\u4e00-\u9fff]{2,4})给我做", message)
     if staff_match:
         slots["preferred_staff"] = staff_match.group(1)
+    else:
+        mentioned_staff = next(
+            (name for name in KNOWN_STAFF_NAMES if name in message),
+            None,
+        )
+        if mentioned_staff:
+            slots["preferred_staff"] = mentioned_staff
     return slots
 
 
@@ -1465,9 +1605,7 @@ def _canonical_natural_service(candidate: str) -> str:
             normalized = cleaned
             changed = True
 
-    if normalized == "肩颈按摩":
-        return "肩颈放松"
-    return normalized
+    return _SERVICE_ALIASES.get(normalized, normalized)
 
 
 @dataclass(frozen=True)
@@ -1722,9 +1860,11 @@ def _normalize_hour(period: str | None, raw_hour: str, raw_minute: str | None = 
         "八": 8,
         "九": 9,
         "十": 10,
+        "十一": 11,
+        "十二": 12,
     }
     hour = chinese_numbers.get(raw_hour, int(raw_hour) if raw_hour.isdigit() else 0)
-    if period in {"下午", "晚上"} and hour < 12:
+    if period in {"下午", "晚上", "中午", "晚"} and hour < 12:
         hour += 12
     minute = _normalize_minute(raw_minute)
     return f"{hour:02d}:{minute:02d}"
@@ -1741,7 +1881,9 @@ def _normalize_minute(raw_minute: str | None) -> int:
 
 def _select_time_match(message: str) -> re.Match[str] | None:
     pattern = re.compile(
-        r"(上午|下午|晚上)?\s*(\d{1,2}|一|二|两|三|四|五|六|七|八|九|十)点(半|[0-5]?\d分?)?(?![的儿也])"
+        r"(上午|下午|晚上|中午|晚)?\s*"
+        r"(\d{1,2}|十[一二]?|一|二|两|三|四|五|六|七|八|九)点"
+        r"(半|[0-5]?\d分?)?(?![儿也])"
     )
     for match in pattern.finditer(message):
         if _is_contextual_time_match(message, match):
@@ -1758,7 +1900,19 @@ def _is_contextual_time_match(message: str, match: re.Match[str]) -> bool:
     suffix = message[match.end() : match.end() + 3]
     has_time_context = any(
         marker in prefix or marker in suffix
-        for marker in ("今天", "明天", "约", "预约", "改约", "到", "上午", "下午", "晚上")
+        for marker in (
+            "今天",
+            "明天",
+            "约",
+            "预约",
+            "改约",
+            "到",
+            "上午",
+            "下午",
+            "晚上",
+            "中午",
+            "晚",
+        )
     )
     if raw_hour in {"一", "1"} and not has_time_context:
         return False
