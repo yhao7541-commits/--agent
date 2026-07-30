@@ -106,6 +106,33 @@ def test_initial_prompt_contains_allowed_context_routes_and_actual_model_schema(
     } == set(intent_schema["enum"])
 
 
+def test_initial_prompt_defines_mutually_exclusive_intent_boundaries():
+    prompt = build_initial_prompt(
+        message="请理解这个业务请求",
+        booking_slots={},
+        booking_slot_sources={},
+        local_date="2026-07-22",
+    )
+
+    assert "booking creates or continues a new booking" in prompt
+    assert "reschedule modifies an existing identified booking" in prompt
+    assert "cancel removes an existing identified booking" in prompt
+    assert "memory stores a preference or fact" in prompt
+    assert "delete_memory forgets or refuses to store information" in prompt
+    assert "Multiple independent business actions require clarification" in prompt
+    assert "requires_clarification is true, intent must be clarification" in prompt
+    assert "Do not treat a proposed-slot correction as reschedule without" in prompt
+    assert "Colloquial removal or withdrawal of an identified booking is cancel" in prompt
+
+
+def test_prompt_taxonomy_does_not_copy_frozen_evaluation_messages():
+    source = Path(decision_prompt.__file__).read_text(encoding="utf-8")
+
+    assert "取消 booking_6001，再约明天下午" not in source
+    assert "不要记住我刚才说的力度偏好" not in source
+    assert "把 booking_2048 这个单撤掉" not in source
+
+
 def test_prompt_examples_are_utf8_chinese_without_mojibake_markers():
     source = Path(__file__).read_text(encoding="utf-8")
 

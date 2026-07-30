@@ -68,6 +68,18 @@ _ALLOWED_ROUTES = {
     intent: {"route": route, "description": _ROUTE_DESCRIPTIONS[route]}
     for intent, route in _INTENT_TO_ROUTE.items()
 }
+_INTENT_TAXONOMY_INSTRUCTIONS = (
+    "Intent taxonomy: booking creates or continues a new booking.",
+    "Intent taxonomy: reschedule modifies an existing identified booking.",
+    "Intent taxonomy: cancel removes an existing identified booking.",
+    "Intent taxonomy: memory stores a preference or fact.",
+    "Intent taxonomy: delete_memory forgets or refuses to store information.",
+    "Do not treat a proposed-slot correction as reschedule without an existing "
+    "booking identifier in the message or accepted context.",
+    "Colloquial removal or withdrawal of an identified booking is cancel.",
+    "Multiple independent business actions require clarification; do not choose one.",
+    "When requires_clarification is true, intent must be clarification.",
+)
 _ERROR_TYPE_MAP = {
     "missing": "missing",
     "extra_forbidden": "extra_forbidden",
@@ -100,6 +112,7 @@ def build_initial_prompt(
             "Return only one JSON object that validates against MODEL_DECISION_JSON_SCHEMA.",
             "Return only ModelDecision fields. Do not output a route field; runtime "
             "routes the selected intent deterministically.",
+            *_INTENT_TAXONOMY_INSTRUCTIONS,
             "If the request is ambiguous, select clarification and list only the missing "
             "details in ambiguities.",
             "Do not execute tools, bookings, cancellations, memory writes, or escalations.",
