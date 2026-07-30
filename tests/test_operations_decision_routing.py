@@ -735,6 +735,169 @@ def test_hybrid_nonbooking_decision_drops_booking_slot_candidates():
     assert result["model_decision"]["extracted_slots"] == {}
 
 
+@pytest.mark.parametrize(
+    ("message", "accepted_slots", "model_slots", "expected_slots"),
+    [
+        (
+            "把 booking_5102 改到后天十点，顺便记住我喜欢安静房",
+            {},
+            {
+                "booking_id": "booking_5102",
+                "date": "2099-01-03",
+                "time_window": "10:00",
+                "special_requests": "安静一点的房间",
+            },
+            {"booking_id": "booking_5102"},
+        ),
+        (
+            "这周找个晚上约肩颈放松",
+            {},
+            {
+                "service_type": "肩颈放松",
+                "time_window": "18:00-21:00",
+            },
+            {"service_type": "肩颈放松"},
+        ),
+        (
+            "明天上午或者后天下午都行",
+            {},
+            {"date": "2099-01-02", "time_window": "09:00-12:00"},
+            {},
+        ),
+        (
+            "2099年1月2日三点和四点我都不确定",
+            {},
+            {"date": "2099-01-02", "time_window": "15:00"},
+            {"date": "2099-01-02"},
+        ),
+        (
+            "这单取消还是改到明天，你先问清楚我",
+            {"booking_id": "booking_7114"},
+            {"date": "2099-01-02"},
+            {"booking_id": "booking_7114"},
+        ),
+    ],
+)
+def test_hybrid_clarification_keeps_only_interpretation_invariant_slots(
+    message,
+    accepted_slots,
+    model_slots,
+    expected_slots,
+):
+    engine = CountingDecisionEngine(
+        _decision("booking", extracted_slots=model_slots)
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-evidence-projection",
+            "message": message,
+            "booking_slots": accepted_slots,
+        },
+        decision_engine=engine,
+    )
+
+    assert result["intent"] == "clarification"
+    assert result["model_decision"]["extracted_slots"] == expected_slots
+
+
+def test_hybrid_current_turn_correction_uses_accepted_booking_id_and_staff_polarity():
+    engine = CountingDecisionEngine(
+        _decision(
+            "cancel",
+            extracted_slots={
+                "booking_id": "booking_4201",
+                "preferred_staff": "张伟",
+            },
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-polarity-slots",
+            "message": "取消的不是 booking_4201，是 booking_4202；不找张伟",
+        },
+        decision_engine=engine,
+    )
+
+    assert result["model_decision"]["extracted_slots"] == {
+        "booking_id": "booking_4202"
+    }
+
+
+def test_hybrid_negative_staff_preference_removes_model_candidate():
+    engine = CountingDecisionEngine(
+        _decision(
+            "booking",
+            extracted_slots={
+                "service_type": "足疗",
+                "date": "2099-07-30",
+                "time_window": "15:00",
+                "preferred_staff": "张伟",
+            },
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-negative-staff",
+            "message": "不找张伟，2099年7月30日下午三点约足疗",
+        },
+        decision_engine=engine,
+    )
+
+    assert "preferred_staff" not in result["model_decision"]["extracted_slots"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_date"),
+    [
+        ("明晚八点来个全身按摩", None),
+        ("不是明天，是2099年7月26日下午两点约精油按摩", "2099-07-26"),
+    ],
+)
+def test_hybrid_date_evidence_handles_colloquial_and_corrected_dates(
+    message,
+    expected_date,
+):
+    engine = CountingDecisionEngine(
+        _decision(
+            "booking",
+            extracted_slots={"date": "2099-07-26"},
+        )
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-date-evidence",
+            "message": message,
+        },
+        decision_engine=engine,
+    )
+
+    actual_date = result["model_decision"]["extracted_slots"].get("date")
+    if expected_date is None:
+        assert actual_date != "2099-07-26"
+    else:
+        assert actual_date == expected_date
+
+
+def test_hybrid_chinese_sixteen_hour_is_not_parsed_as_suffix_six():
+    engine = CountingDecisionEngine(
+        _decision("booking", extracted_slots={"time_window": "16:00"})
+    )
+
+    result = run_operations_turn(
+        {
+            "conversation_id": "conv-sixteen-hour",
+            "message": "上午说错了，要下午十六点",
+        },
+        decision_engine=engine,
+    )
+
+    assert result["model_decision"]["extracted_slots"]["time_window"] == "16:00"
+
+
 def test_hybrid_boundary_normalizes_rule_fallback_without_changing_source():
     engine = CountingDecisionEngine(_decision("greeting"), source="rule_fallback")
 

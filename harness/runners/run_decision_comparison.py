@@ -50,7 +50,7 @@ from tools.customer_tools import isolated_customer_memory_store
 
 DEFAULT_DATASET = Path("harness/datasets/decision_long_tail_cases.yaml")
 DEFAULT_OUTPUT_DIR = Path("data/evaluation")
-PROMPT_VERSION = "operations-decision-v3"
+PROMPT_VERSION = "operations-decision-v4"
 _INTENTS = set(DecisionIntent.__args__)
 _EXPECTED_DATASET_VERSION = "decision-long-tail-v2"
 _EXPECTED_DATE_ANCHOR = "2026-07-22"

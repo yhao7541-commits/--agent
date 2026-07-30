@@ -21,7 +21,10 @@ from tools.gateway import ToolGateway
 from tools.registry import build_default_tool_registry
 from tools.schemas import ToolExecutionContext
 
-from .decision_boundaries import analyze_intent_boundary
+from .decision_boundaries import (
+    analyze_intent_boundary,
+    clarification_stable_slot_fields,
+)
 from .decision_client import LangChainDecisionClient
 from .decision_engine import (
     DecisionEngineResult,
@@ -83,6 +86,7 @@ KNOWN_STAFF_NAMES = {
     "吴婷",
     "郑斌",
     "何静",
+    "王芳",
     "李雷",  # Deterministic availability fixture recognizes this name as unavailable.
 }
 BOOKING_WRITE_TOOLS = {"create_booking", "reschedule_booking", "cancel_booking"}
@@ -1116,9 +1120,7 @@ def _apply_boundary_resolution(
         return result
 
     raw_intent = result.decision.intent
-    ambiguities = (
-        ["multiple_business_actions"] if boundary.requires_clarification else []
-    )
+    ambiguities = [boundary.reason] if boundary.requires_clarification else []
     decision = result.decision.model_copy(
         update={
             "intent": boundary.intent,
@@ -1204,6 +1206,12 @@ def _normalize_hybrid_decision_slots(
         accepted_slots = _canonicalize_decision_slot_values(
             state.get("booking_slots", {})
         )
+        if "还是" in message:
+            explicit_user_slots = {
+                field: value
+                for field, value in explicit_user_slots.items()
+                if accepted_slots.get(field) != value
+            }
         for field, value in tuple(slots.items()):
             if (
                 field not in explicit_user_slots
@@ -1214,9 +1222,42 @@ def _normalize_hybrid_decision_slots(
 
         if (
             "preferred_staff" in slots
-            and slots["preferred_staff"] not in KNOWN_STAFF_NAMES
+            and (
+                slots["preferred_staff"] not in KNOWN_STAFF_NAMES
+                or _is_negated_staff_mention(message, slots["preferred_staff"])
+            )
         ):
             slots.pop("preferred_staff")
+        if (
+            decision.intent in {"reschedule", "cancel"}
+            and accepted_slots.get("booking_id")
+            and not slots.get("booking_id")
+            and re.search(r"(?:这单|这个预约|该预约|本次预约|它|再晚)", message)
+        ):
+            slots["booking_id"] = accepted_slots["booking_id"]
+        if decision.intent == "clarification":
+            stable_fields = clarification_stable_slot_fields(
+                message,
+                result.metadata.boundary_reason,
+            )
+            preserve_context_booking_id = bool(
+                accepted_slots.get("booking_id")
+                and result.metadata.boundary_reason == "multiple_business_actions"
+                and re.search(r"(?:这单|这个预约|该预约|本次预约)", message)
+            )
+            if preserve_context_booking_id:
+                stable_fields = stable_fields | {"booking_id"}
+            slots = {
+                field: value
+                for field, value in slots.items()
+                if field in stable_fields
+            }
+            if (
+                "booking_id" in stable_fields
+                and "booking_id" not in slots
+                and accepted_slots.get("booking_id")
+            ):
+                slots["booking_id"] = accepted_slots["booking_id"]
 
     normalized_decision = decision.model_copy(
         update={
@@ -1373,8 +1414,40 @@ def _booking_date_expression(message: str) -> tuple[str, int, int] | None:
         start = message.index(stripped)
         return value, start, start + len(stripped)
 
-    relative_days = {"今天": 0, "明天": 1, "后天": 2, "大后天": 3}
-    match = re.search(r"大后天|后天|明天|今天", message)
+    absolute_matches = [
+        match
+        for match in re.finditer(
+            r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日|"
+            r"(?<!\d)(\d{1,2})[./](\d{1,2})(?!\d)",
+            message,
+        )
+        if not _is_negated_span(message, match.start())
+    ]
+    if absolute_matches:
+        match = absolute_matches[-1]
+        year = int(match.group(1) or today.year)
+        month = int(match.group(2) or match.group(4))
+        day = int(match.group(3) or match.group(5))
+        try:
+            value = datetime(year, month, day).date().isoformat()
+        except ValueError:
+            return None
+        return value, match.start(), match.end()
+
+    relative_days = {
+        "今天": 0,
+        "明天": 1,
+        "明晚": 1,
+        "明儿": 1,
+        "后天": 2,
+        "大后天": 3,
+    }
+    relative_matches = [
+        match
+        for match in re.finditer(r"大后天|后天|明天|明晚|明儿|今天", message)
+        if not _is_negated_span(message, match.start())
+    ]
+    match = relative_matches[-1] if relative_matches else None
     if match:
         value = today + timedelta(days=relative_days[match.group(0)])
         return value.isoformat(), match.start(), match.end()
@@ -1401,6 +1474,11 @@ def _booking_date_expression(message: str) -> tuple[str, int, int] | None:
         days_ahead = (target_weekday - today.weekday()) % 7
         value = today + timedelta(days=days_ahead or 7)
     return value.isoformat(), match.start(), match.end()
+
+
+def _is_negated_span(message: str, start: int) -> bool:
+    prefix = message[max(0, start - 4) : start]
+    return bool(re.search(r"(?:不是|并非)\s*$", prefix))
 
 
 def _normalize_booking_date(message: str) -> str | None:
@@ -1501,9 +1579,14 @@ def _normalize_booking_time_candidate(value: str) -> str | None:
 
 def _extract_user_booking_slots(message: str) -> dict[str, Any]:
     slots: dict[str, Any] = {}
-    booking_id_match = BOOKING_ID_TOKEN_PATTERN.search(message)
-    if booking_id_match:
-        slots["booking_id"] = booking_id_match.group(0)
+    booking_id_matches = list(BOOKING_ID_TOKEN_PATTERN.finditer(message))
+    if booking_id_matches:
+        selected_booking_id = (
+            booking_id_matches[-1]
+            if "不是" in message and len(booking_id_matches) > 1
+            else booking_id_matches[0]
+        )
+        slots["booking_id"] = selected_booking_id.group(0)
 
     labeled_service = re.search(r"服务项目[：:]\s*([^\s，。；;]+)", message)
     natural_service = re.search(
@@ -1567,11 +1650,15 @@ def _extract_user_booking_slots(message: str) -> dict[str, Any]:
         staff_match = re.search(r"找\s*([\u4e00-\u9fff]{2,4})技师", message)
     if not staff_match:
         staff_match = re.search(r"([\u4e00-\u9fff]{2,4})给我做", message)
-    if staff_match:
+    if staff_match and not _is_negated_staff_mention(message, staff_match.group(1)):
         slots["preferred_staff"] = staff_match.group(1)
     else:
         mentioned_staff = next(
-            (name for name in KNOWN_STAFF_NAMES if name in message),
+            (
+                name
+                for name in KNOWN_STAFF_NAMES
+                if name in message and not _is_negated_staff_mention(message, name)
+            ),
             None,
         )
         if mentioned_staff:
@@ -1606,6 +1693,14 @@ def _canonical_natural_service(candidate: str) -> str:
             changed = True
 
     return _SERVICE_ALIASES.get(normalized, normalized)
+
+
+def _is_negated_staff_mention(message: str, name: str) -> bool:
+    for match in re.finditer(re.escape(name), message):
+        prefix = message[max(0, match.start() - 4) : match.start()]
+        if re.search(r"(?:不找|别找|不要|不是|排除)\s*$", prefix):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -1862,6 +1957,14 @@ def _normalize_hour(period: str | None, raw_hour: str, raw_minute: str | None = 
         "十": 10,
         "十一": 11,
         "十二": 12,
+        "十三": 13,
+        "十四": 14,
+        "十五": 15,
+        "十六": 16,
+        "十七": 17,
+        "十八": 18,
+        "十九": 19,
+        "仨": 3,
     }
     hour = chinese_numbers.get(raw_hour, int(raw_hour) if raw_hour.isdigit() else 0)
     if period in {"下午", "晚上", "中午", "晚"} and hour < 12:
@@ -1882,7 +1985,7 @@ def _normalize_minute(raw_minute: str | None) -> int:
 def _select_time_match(message: str) -> re.Match[str] | None:
     pattern = re.compile(
         r"(上午|下午|晚上|中午|晚)?\s*"
-        r"(\d{1,2}|十[一二]?|一|二|两|三|四|五|六|七|八|九)点"
+        r"(\d{1,2}|十[一二三四五六七八九]?|一|二|两|三|四|五|六|七|八|九|仨)点"
         r"(半|[0-5]?\d分?)?(?![儿也])"
     )
     for match in pattern.finditer(message):

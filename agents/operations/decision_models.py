@@ -30,6 +30,9 @@ BoundaryReason = Literal[
     "new_booking_correction",
     "existing_booking_change",
     "colloquial_cancel",
+    "temporal_uncertainty",
+    "underspecified_change",
+    "referential_uncertainty",
 ]
 
 

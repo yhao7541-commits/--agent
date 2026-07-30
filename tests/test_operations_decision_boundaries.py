@@ -77,7 +77,6 @@ def test_resolves_stable_business_boundaries(
         ("查询并确认明天下午是否有空", {}),
         ("把这个单撤掉", {}),
         ("改成明天下午四点", {}),
-        ("我还没决定要不要取消 booking_2048", {}),
     ],
 )
 def test_defers_when_no_high_confidence_boundary_exists(message, accepted_slots):
@@ -94,6 +93,55 @@ def test_single_booking_action_with_multiple_slot_changes_is_not_multi_action():
 
     assert result.intent == "reschedule"
     assert result.reason == "existing_booking_change"
+
+
+@pytest.mark.parametrize(
+    ("message", "accepted_slots", "reason"),
+    [
+        ("这周找个晚上约肩颈放松", {}, "temporal_uncertainty"),
+        ("明天上午或者后天下午都行", {}, "temporal_uncertainty"),
+        ("booking_6104 往后挪一挪", {}, "underspecified_change"),
+        ("我还没决定要不要取消 booking_2048", {}, "temporal_uncertainty"),
+        (
+            "项目保留肩颈，日期改明天，但几点我再想想",
+            {"service_type": "肩颈放松"},
+            "temporal_uncertainty",
+        ),
+        ("帮我约肩颈和足疗，各安排一个时间", {}, "multiple_business_actions"),
+        (
+            "记住我不喜欢香味，同时删掉我喜欢精油的记录",
+            {},
+            "multiple_business_actions",
+        ),
+        ("预约明晚足疗，再问下会员折扣", {}, "multiple_business_actions"),
+        ("先预约7月30日推拿，再把日期改成8月1日", {}, "multiple_business_actions"),
+        ("今天约足疗，明天约肩颈，一起办", {}, "multiple_business_actions"),
+    ],
+)
+def test_resolves_structural_ambiguity_evidence(
+    message,
+    accepted_slots,
+    reason,
+):
+    result = analyze_intent_boundary(message, accepted_slots)
+
+    assert result.intent == "clarification"
+    assert result.requires_clarification is True
+    assert result.reason == reason
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "预约明天下午三点肩颈放松",
+        "把 booking_3001 改到明天下午四点",
+        "下午四点约足疗",
+    ],
+)
+def test_structural_ambiguity_does_not_capture_clear_single_actions(message):
+    result = analyze_intent_boundary(message, {})
+
+    assert result.intent != "clarification"
 
 
 @pytest.mark.parametrize(
