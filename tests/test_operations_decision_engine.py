@@ -480,10 +480,13 @@ def test_decision_engine_first_call_success_has_validated_llm_metadata():
         "attempt_count": 1,
         "repair_count": 0,
         "latency_ms": 250,
-        "input_tokens": 13,
-        "output_tokens": 7,
-        "fallback_reason": None,
-    }
+            "input_tokens": 13,
+            "output_tokens": 7,
+            "fallback_reason": None,
+            "boundary_applied": False,
+            "boundary_reason": None,
+            "raw_intent": None,
+        }
     assert result.errors == []
     assert client.calls[0].timeout_seconds == 2
 

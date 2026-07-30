@@ -19,7 +19,11 @@ def test_operations_agent_builds_one_graph_per_instance(monkeypatch):
             self.invocations.append(state)
             return state
 
-    def fake_build_operations_graph(decision_engine=None):
+    def fake_build_operations_graph(
+        decision_engine=None,
+        tool_gateway_factory=None,
+    ):
+        assert tool_gateway_factory is None
         graph = FakeGraph()
         built_graphs.append((decision_engine, graph))
         return graph
