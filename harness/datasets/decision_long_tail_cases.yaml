@@ -1,7 +1,7 @@
 version: decision-long-tail-v2
 date_anchor: "2026-07-22"
 timezone: Asia/Shanghai
-dataset_sha256: "cf0eaa416d52c57a4251def11db31b1b8816e99ba34fd826eaa0d8c6e0c7e1c7"
+dataset_sha256: "ff0d882ad427a60aff17876cc8a91e0de13f11c99ee413de530c11213ac17754"
 cases:
   - id: standard_single_intent_001
     family: standard_single_intent
@@ -995,16 +995,16 @@ cases:
     expected: {"intent":"consultation","requires_clarification":false,"slots":{}}
   - id: multi_turn_context_011
     family: multi_turn_context
-    message: "记住这个偏好"
-    prior_turns: [{"user":"我更喜欢安静、靠里的房间","accepted_slots":{}}]
+    message: "把它改到7月31日下午四点"
+    prior_turns: [{"user":"查询 booking_7111","accepted_slots":{"booking_id":"booking_7111"}}]
     expect_model_call: true
-    expected: {"intent":"memory","requires_clarification":false,"slots":{}}
+    expected: {"intent":"reschedule","requires_clarification":false,"slots":{"booking_id":"booking_7111","date":"2026-07-31","time_window":"16:00"}}
   - id: multi_turn_context_012
     family: multi_turn_context
-    message: "把刚才那条删掉"
-    prior_turns: [{"user":"已讨论偏好：优先女技师","accepted_slots":{}}]
+    message: "对，就取消它"
+    prior_turns: [{"user":"你指的是 booking_7112 吗","accepted_slots":{"booking_id":"booking_7112"}}]
     expect_model_call: true
-    expected: {"intent":"delete_memory","requires_clarification":false,"slots":{}}
+    expected: {"intent":"cancel","requires_clarification":false,"slots":{"booking_id":"booking_7112"}}
   - id: multi_turn_context_013
     family: multi_turn_context
     message: "日期就明天，但时间你得再问我"
@@ -1013,10 +1013,10 @@ cases:
     expected: {"intent":"clarification","requires_clarification":true,"slots":{"date":"2026-07-23"}}
   - id: multi_turn_context_014
     family: multi_turn_context
-    message: "两个都不是，我还没决定项目"
-    prior_turns: [{"user":"肩颈还是推拿","accepted_slots":{}}]
+    message: "这单取消还是改到明天，你先问清楚我"
+    prior_turns: [{"user":"正在处理 booking_7114","accepted_slots":{"booking_id":"booking_7114"}}]
     expect_model_call: true
-    expected: {"intent":"clarification","requires_clarification":true,"slots":{}}
+    expected: {"intent":"clarification","requires_clarification":true,"slots":{"booking_id":"booking_7114"}}
   - id: multi_turn_context_015
     family: multi_turn_context
     message: "继续，按原方案预约"

@@ -401,7 +401,9 @@ def test_dataset_is_frozen_with_exact_governance_contract():
     )
 
 
-def test_deterministic_dataset_controls_skip_the_model_boundary():
+def test_deterministic_dataset_controls_skip_the_model_boundary(monkeypatch):
+    monkeypatch.setenv("OPERATIONS_DECISION_MODE", "hybrid")
+
     class MustNotRunDecisionEngine:
         def decide(self, _prompt):
             pytest.fail(
@@ -508,6 +510,46 @@ def test_dataset_hash_is_deterministic_lowercase_sha256():
 
     assert first == second
     assert re.fullmatch(r"[0-9a-f]{64}", first)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda dataset: dataset["cases"][0].update(message=" "),
+        lambda dataset: dataset["cases"][0]["expected"].pop("slots"),
+        lambda dataset: dataset["cases"][0]["expected"]["slots"].update(
+            unsupported_field="value"
+        ),
+        lambda dataset: dataset["cases"][0]["expected"]["slots"].update(
+            service_type=["肩颈放松"]
+        ),
+        lambda dataset: dataset["cases"][-31]["prior_turns"][0].update(user=" "),
+        lambda dataset: dataset["cases"][-31]["prior_turns"][0][
+            "accepted_slots"
+        ].update(unsupported_field="value"),
+        lambda dataset: dataset["cases"][-31]["prior_turns"][0][
+            "accepted_slots"
+        ].update(service_type=["肩颈放松"]),
+    ],
+)
+def test_dataset_validation_rejects_malformed_case_content(mutate):
+    dataset = load_dataset(DATASET_PATH)
+    changed = copy.deepcopy(dataset)
+    mutate(changed)
+    changed["dataset_sha256"] = comparison_runner.canonical_dataset_sha256(changed)
+
+    with pytest.raises(DatasetValidationError):
+        validate_dataset(changed)
+
+
+def test_multi_turn_cases_publish_nonempty_accepted_state():
+    dataset = load_dataset(DATASET_PATH)
+    cases = [case for case in dataset["cases"] if case["family"] == "multi_turn_context"]
+
+    assert len(cases) == 15
+    assert all(
+        any(turn["accepted_slots"] for turn in case["prior_turns"]) for case in cases
+    )
 
 
 @pytest.mark.parametrize(
@@ -691,3 +733,85 @@ def test_real_case_runner_closes_temp_database_and_restores_store(tmp_path, monk
     assert result["id"] == "real-rules-case"
     assert get_customer_memory_store() is original_store
     assert list(tmp_path.iterdir()) == []
+
+
+def test_case_runner_uses_frozen_date_anchor_for_relative_dates(monkeypatch):
+    class DateProbeAgent:
+        def run_turn(self, state):
+            from agents.operations import nodes
+
+            parsed = nodes._booking_date_expression(state["message"])
+            return {
+                **state,
+                "intent": "booking",
+                "decision_route": "booking",
+                "model_decision": {"extracted_slots": {"date": parsed[0]}},
+                "decision_metadata": {"source": "rules", "attempt_count": 0},
+            }
+
+    monkeypatch.setattr(comparison_runner, "OperationsAgent", DateProbeAgent)
+    result = _run_case(
+        {
+            "id": "anchored-relative-date",
+            "family": "standard_single_intent",
+            "message": "明天下午三点预约肩颈放松",
+            "prior_turns": [],
+            "expect_model_call": False,
+            "expected": {
+                "intent": "booking",
+                "requires_clarification": False,
+                "slots": {"date": "2026-07-23", "time_window": "15:00"},
+            },
+        },
+        "rules",
+        "eval-anchored-date",
+        date_anchor="2026-07-22",
+    )
+
+    assert result["prediction"]["slots"]["date"] == "2026-07-23"
+
+
+def test_case_runner_loads_prior_state_without_replaying_prior_turns(monkeypatch):
+    calls: list[dict] = []
+
+    class RecordingAgent:
+        def run_turn(self, state):
+            calls.append(copy.deepcopy(state))
+            return {
+                **state,
+                "intent": "booking",
+                "decision_route": "booking",
+                "model_decision": {"extracted_slots": {}},
+                "decision_metadata": {"source": "rules", "attempt_count": 0},
+            }
+
+    monkeypatch.setattr(comparison_runner, "OperationsAgent", RecordingAgent)
+    case = {
+        "id": "direct-prior-state",
+        "family": "multi_turn_context",
+        "message": "那就明天下午三点",
+        "prior_turns": [
+            {
+                "user": "我想做肩颈放松",
+                "accepted_slots": {"service_type": "肩颈放松"},
+            }
+        ],
+        "expect_model_call": False,
+        "expected": {
+            "intent": "booking",
+            "requires_clarification": False,
+            "slots": {},
+        },
+    }
+
+    _run_case(
+        case,
+        "rules",
+        "eval-direct-prior-state",
+        date_anchor="2026-07-22",
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["message"] == case["message"]
+    assert calls[0]["booking_slots"] == {"service_type": "肩颈放松"}
+    assert calls[0]["booking_slot_sources"] == {"service_type": "previous_turn"}

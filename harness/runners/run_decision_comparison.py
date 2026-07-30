@@ -18,11 +18,17 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml
 
 from agents.operations.agent import OperationsAgent
-from agents.operations.decision_models import DecisionIntent, DecisionSettings, ModelDecision
+from agents.operations.decision_models import (
+    BookingSlotCandidates,
+    DecisionIntent,
+    DecisionSettings,
+    ModelDecision,
+)
 from config.model_provider import (
     LocalRuleBasedChatModel,
     ModelConfigurationError,
@@ -62,6 +68,7 @@ _SECRET_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _CASE_STATE_LOCK = threading.Lock()
+_SLOT_KEYS = frozenset(BookingSlotCandidates.model_fields)
 
 
 class DatasetValidationError(ValueError):
@@ -119,8 +126,8 @@ def validate_dataset(dataset: Mapping[str, Any]) -> None:
         family = case.get("family")
         if not isinstance(family, str) or not family:
             raise DatasetValidationError(f"case {case_id} requires a family")
-        if not isinstance(case.get("message"), str):
-            raise DatasetValidationError(f"case {case_id} requires a message")
+        if not isinstance(case.get("message"), str) or not case["message"].strip():
+            raise DatasetValidationError(f"case {case_id} requires a nonblank message")
         if not isinstance(case.get("prior_turns"), list):
             raise DatasetValidationError(f"case {case_id} requires explicit prior_turns")
         if not isinstance(case.get("expect_model_call"), bool):
@@ -134,19 +141,31 @@ def validate_dataset(dataset: Mapping[str, Any]) -> None:
             raise DatasetValidationError(
                 f"case {case_id} requires expected requires_clarification"
             )
-        if not isinstance(expected.get("slots", {}), dict):
-            raise DatasetValidationError(f"case {case_id} expected slots must be a mapping")
+        if "slots" not in expected:
+            raise DatasetValidationError(f"case {case_id} requires explicit expected slots")
+        _validate_slot_mapping(
+            expected["slots"],
+            case_id=case_id,
+            field_name="expected slots",
+        )
         for prior_turn in case["prior_turns"]:
-            if not isinstance(prior_turn, dict) or not isinstance(prior_turn.get("user"), str):
-                raise DatasetValidationError(
-                    f"case {case_id} prior turns require explicit user text"
-                )
-            if "accepted_slots" not in prior_turn or not isinstance(
-                prior_turn["accepted_slots"], dict
+            if (
+                not isinstance(prior_turn, dict)
+                or not isinstance(prior_turn.get("user"), str)
+                or not prior_turn["user"].strip()
             ):
+                raise DatasetValidationError(
+                    f"case {case_id} prior turns require nonblank user text"
+                )
+            if "accepted_slots" not in prior_turn:
                 raise DatasetValidationError(
                     f"case {case_id} prior turns require explicit accepted_slots"
                 )
+            _validate_slot_mapping(
+                prior_turn["accepted_slots"],
+                case_id=case_id,
+                field_name="accepted_slots",
+            )
 
     family_counts = Counter(case["family"] for case in cases)
     if family_counts != _EXPECTED_FAMILY_COUNTS:
@@ -176,6 +195,25 @@ def validate_dataset(dataset: Mapping[str, Any]) -> None:
         raise DatasetValidationError("dataset_sha256 must be a lowercase SHA-256")
     if stored_hash != canonical_dataset_sha256(dataset):
         raise DatasetValidationError("dataset_sha256 does not match canonical content")
+
+
+def _validate_slot_mapping(
+    value: Any,
+    *,
+    case_id: str,
+    field_name: str,
+) -> None:
+    if not isinstance(value, dict):
+        raise DatasetValidationError(f"case {case_id} {field_name} must be a mapping")
+    for field, slot_value in value.items():
+        if field not in _SLOT_KEYS:
+            raise DatasetValidationError(
+                f"case {case_id} {field_name} contains unsupported field {field}"
+            )
+        if not isinstance(slot_value, str) or not slot_value.strip():
+            raise DatasetValidationError(
+                f"case {case_id} {field_name}.{field} must be a nonblank string"
+            )
 
 
 def preflight_live_model() -> dict[str, Any]:
@@ -276,7 +314,16 @@ def run_comparison(
     dataset = load_dataset(dataset_path)
     validate_dataset(dataset)
     provider_config = dict(preflight_fn() or {})
-    run_case = case_runner or _run_case
+    if case_runner is None:
+        def run_case(case, mode, namespace):
+            return _run_case(
+                case,
+                mode,
+                namespace,
+                date_anchor=dataset["date_anchor"],
+            )
+    else:
+        run_case = case_runner
     case_results: dict[str, list[dict[str, Any]]] = {}
     run_id = uuid.uuid4().hex
     for mode in ("rules", "hybrid"):
@@ -362,14 +409,29 @@ def main() -> int:
     return 0
 
 
-def _run_case(case: dict[str, Any], mode: str, namespace: str) -> dict[str, Any]:
+def _run_case(
+    case: dict[str, Any],
+    mode: str,
+    namespace: str,
+    *,
+    date_anchor: str = _EXPECTED_DATE_ANCHOR,
+) -> dict[str, Any]:
     """Run one isolated case; serialized because the application store is process-global."""
     with _CASE_STATE_LOCK:
-        return _run_case_sequential(case, mode, namespace)
+        return _run_case_sequential(
+            case,
+            mode,
+            namespace,
+            date_anchor=date_anchor,
+        )
 
 
 def _run_case_sequential(
-    case: dict[str, Any], mode: str, namespace: str
+    case: dict[str, Any],
+    mode: str,
+    namespace: str,
+    *,
+    date_anchor: str,
 ) -> dict[str, Any]:
     reset_confirmation_token_registry()
     temp_dir = Path(tempfile.mkdtemp(prefix="decision-eval-"))
@@ -378,22 +440,41 @@ def _run_case_sequential(
             state: dict[str, Any] = {
                 "user_id": f"{namespace}-user",
                 "conversation_id": f"{namespace}-conversation",
-                "message": "",
+                "message": case["message"],
             }
-            with _decision_mode(mode):
+            accepted_slots: dict[str, Any] = {}
+            for prior_turn in case["prior_turns"]:
+                accepted_slots.update(prior_turn["accepted_slots"])
+            if accepted_slots:
+                state["booking_slots"] = accepted_slots
+                state["booking_slot_sources"] = {
+                    field: "previous_turn" for field in accepted_slots
+                }
+            with _decision_mode(mode), patch(
+                "agents.operations.nodes.datetime",
+                _anchored_datetime(date_anchor),
+            ):
                 agent = OperationsAgent()
-                for prior_turn in case["prior_turns"]:
-                    state["message"] = prior_turn["user"]
-                    state = agent.run_turn(state)
-                    state["booking_slots"] = dict(prior_turn["accepted_slots"])
-                    state["booking_slot_sources"] = {
-                        field: "previous_turn" for field in state["booking_slots"]
-                    }
-                state["message"] = case["message"]
                 result = agent.run_turn(state)
     finally:
         shutil.rmtree(temp_dir)
     return _normalized_case_result(case, result)
+
+
+def _anchored_datetime(date_anchor: str) -> type[datetime]:
+    anchor = datetime.strptime(date_anchor, "%Y-%m-%d")
+
+    class AnchoredDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(
+                anchor.year,
+                anchor.month,
+                anchor.day,
+                tzinfo=tz,
+            )
+
+    return AnchoredDateTime
 
 
 def _normalized_case_result(case: dict[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
