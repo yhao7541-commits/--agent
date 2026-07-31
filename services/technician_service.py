@@ -9,8 +9,8 @@ logger = logging.getLogger(__name__)
 class TechnicianService:
     """技师服务类 - 管理技师数据和默认初始化"""
     
-    def __init__(self):
-        self.db = DatabaseRouter()
+    def __init__(self, db: DatabaseRouter | None = None):
+        self.db = db or DatabaseRouter()
         
         # 默认技师数据（10人，其中有两位擅长内容接近）
         self.default_technicians = [

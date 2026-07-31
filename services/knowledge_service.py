@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from threading import Lock, RLock
 from typing import Any
 
@@ -276,6 +277,8 @@ class KnowledgeService:
                     if doc:
                         if category and doc.get("category") != category:
                             continue
+                        if not _document_has_lexical_support(query, doc):
+                            continue
                         doc["score"] = float(score)
                         doc["rank"] = len(results) + 1
                         results.append(doc)
@@ -476,3 +479,63 @@ def get_knowledge_service() -> KnowledgeService:
             if _knowledge_service is None:
                 _knowledge_service = KnowledgeService()
     return _knowledge_service
+
+
+_GENERIC_QUERY_TERMS = {
+    "你们",
+    "我们",
+    "有没有",
+    "有没",
+    "没有",
+    "什么",
+    "怎么",
+    "怎样",
+    "哪些",
+    "推荐",
+    "一个",
+    "一位",
+    "按摩",
+    "套餐",
+    "政策",
+    "服务",
+    "项目",
+    "门店",
+    "技师",
+    "师傅",
+}
+_QUERY_SUPPORT_ALIASES = {
+    "迟到": {"预约", "更改", "取消", "改期"},
+    "晚到": {"预约", "更改", "取消", "改期"},
+    "服务项目": {"推拿", "按摩", "价格"},
+}
+
+
+def _document_has_lexical_support(query: str, document: dict[str, Any]) -> bool:
+    searchable = " ".join(
+        [
+            str(document.get("content") or ""),
+            str(document.get("category") or ""),
+            " ".join(document.get("keywords") or []),
+        ]
+    ).lower()
+    query_text = query.lower()
+    for marker, aliases in _QUERY_SUPPORT_ALIASES.items():
+        if marker in query_text and any(alias in searchable for alias in aliases):
+            return True
+
+    lexical_query = query_text
+    for generic_term in sorted(_GENERIC_QUERY_TERMS, key=len, reverse=True):
+        lexical_query = lexical_query.replace(generic_term, " ")
+
+    terms: set[str] = set()
+    for segment in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", lexical_query):
+        if segment.isascii():
+            if len(segment) >= 2:
+                terms.add(segment)
+            continue
+        for size in (2, 3, 4):
+            terms.update(
+                segment[index : index + size]
+                for index in range(len(segment) - size + 1)
+            )
+    return any(term in searchable for term in terms)

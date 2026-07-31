@@ -180,3 +180,23 @@ def test_explicit_gender_is_a_candidate_filter_not_only_a_score_bonus(tmp_path):
 
     assert result["staff"]
     assert all(candidate["gender"] == "女" for candidate in result["staff"])
+
+
+def test_default_initialization_bootstraps_fresh_technician_database(tmp_path):
+    db_path = tmp_path / "fresh-recommendations.db"
+    db = DatabaseRouter(f"sqlite:///{db_path.as_posix()}")
+    service = TechnicianRecommendationService(
+        db=db,
+        initialize_defaults=True,
+    )
+
+    result = service.recommend(
+        RecommendationContext(
+            user_id="fresh_user",
+            conversation_id="fresh_conversation",
+        )
+    )
+
+    assert len(db.technicians.get_all_technicians()) == 10
+    assert len(result["staff"]) == 3
+    assert result["staff"][0]["name"] == "张伟"

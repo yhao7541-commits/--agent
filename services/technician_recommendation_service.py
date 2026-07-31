@@ -45,8 +45,18 @@ class RecommendationContext:
 
 
 class TechnicianRecommendationService:
-    def __init__(self, db: DatabaseRouter | None = None):
+    def __init__(
+        self,
+        db: DatabaseRouter | None = None,
+        *,
+        initialize_defaults: bool | None = None,
+    ):
         self.db = db or DatabaseRouter()
+        should_initialize = db is None if initialize_defaults is None else initialize_defaults
+        if should_initialize:
+            from services.technician_service import TechnicianService
+
+            TechnicianService(db=self.db).initialize_default_technicians()
 
     def recommend(
         self,
