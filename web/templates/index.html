@@ -460,6 +460,7 @@
             }
         }
     </style>
+    <link href="/static/apple-ui.css" rel="stylesheet">
 </head>
 <body>
     <main class="app-shell">
@@ -720,7 +721,7 @@
         } finally {
             sendBtn.disabled = false;
             sendBtn.innerHTML = '<i class="fas fa-paper-plane"></i> 发送';
-            userInput.focus();
+            userInput.focus({preventScroll: true});
         }
     };
 
@@ -729,13 +730,13 @@
         chatBox.innerHTML = '';
         chatBox.appendChild(welcomeMessage);
         lastBotBubble = null;
-        userInput.focus();
+        userInput.focus({preventScroll: true});
     };
 
     document.querySelectorAll('.quick-fill').forEach((button) => {
         button.addEventListener('click', () => {
             userInput.value = button.dataset.message || '';
-            userInput.focus();
+            userInput.focus({preventScroll: true});
         });
     });
 
@@ -747,7 +748,9 @@
     });
 
     window.addEventListener('load', function() {
-        userInput.focus();
+        if (window.matchMedia('(min-width: 921px)').matches) {
+            userInput.focus({preventScroll: true});
+        }
     });
     </script>
 </body>
