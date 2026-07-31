@@ -421,3 +421,21 @@ def test_staff_and_customer_read_tools_execute_without_confirmation():
     assert staff_result.output["staff"]
     assert profile_result.success is True
     assert profile_result.output["user_id"] == "user_001"
+
+
+def test_staff_lookup_accepts_recommendation_without_schedule_filters():
+    gateway = ToolGateway(build_default_tool_registry())
+    context = ToolExecutionContext(
+        user_id="user_001",
+        conversation_id="conv_recommendation",
+        trace_id="trace_recommendation",
+    )
+
+    result = gateway.execute("find_available_staff", {}, context)
+
+    assert result.success is True
+    assert result.output["staff"][0]["name"] == "张伟"
+    assert result.output["staff"][0]["availability_verified"] is False
+    assert len(result.output["staff"]) == 3
+    assert result.output["recommendation_run_id"]
+    assert result.output["strategy_version"] == "technician-recommendation-v1"

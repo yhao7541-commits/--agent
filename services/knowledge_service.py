@@ -1,10 +1,14 @@
-# services/knowledge_service.py
+import asyncio
+import logging
+import os
+from threading import Lock, RLock
+from typing import Any
 
 import numpy as np
-from typing import List, Dict
+
 from db.db_router import DatabaseRouter
+
 from .text_embedding import embed_input
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -13,16 +17,37 @@ try:
 except ImportError:
     faiss = None
 
+
+class KnowledgeIndexSyncError(RuntimeError):
+    def __init__(self, message: str, *, persisted: bool) -> None:
+        super().__init__(message)
+        self.persisted = persisted
+
+
 class KnowledgeService:
     """知识库服务类 - 结合数据库存储和向量检索"""
     
-    def __init__(self, db_path: str = 'sqlite:///data/smart_appointment.db'):
+    def __init__(
+        self,
+        db_path: str = "sqlite:///data/smart_appointment.db",
+        min_score: float | None = None,
+    ):
         # 使用统一的DatabaseRouter，符合架构设计
         self.db_router = DatabaseRouter(db_path)
         self.db = self.db_router.knowledge  # 通过router访问knowledge repository
         self.index = None
         self.document_ids = []  # 维护文档ID与索引位置的映射
         self.initialized = False
+        self._index_lock = RLock()
+        self._initialization_lock = Lock()
+        self._index_state = "uninitialized"
+        self._index_error: str | None = None
+        self._indexed_document_count = 0
+        self.min_score = (
+            float(os.getenv("KNOWLEDGE_MIN_SCORE", "0.55"))
+            if min_score is None
+            else min_score
+        )
         
         # 默认知识库内容
         self.default_knowledge = [
@@ -80,6 +105,8 @@ class KnowledgeService:
 
     async def initialize(self):
         """初始化知识库服务"""
+        if self.initialized and self._index_state in {"ready", "empty"}:
+            return
         try:
             # 检查数据库中是否已有数据
             existing_docs = self.db.get_all_documents()
@@ -125,90 +152,161 @@ class KnowledgeService:
             documents = self.db.get_all_documents()
             if not documents:
                 logger.warning("没有文档可用于构建索引")
+                with self._index_lock:
+                    self.index = None
+                    self.document_ids = []
+                    self._index_state = "empty"
+                    self._index_error = None
+                    self._indexed_document_count = 0
                 return
 
             embeddings = []
-            self.document_ids = []
-            
-            for doc in documents:
-                if doc.get('embedding'):
-                    embeddings.append(doc['embedding'])
-                    self.document_ids.append(doc['id'])
+            document_ids = []
+
+            first_document = documents[0]
+            first_text = self._embedding_text(first_document)
+            probe_embedding = embed_input(first_text)
+            expected_dimension = len(probe_embedding)
+
+            for position, doc in enumerate(documents):
+                stored_embedding = doc.get("embedding")
+                if (
+                    isinstance(stored_embedding, list)
+                    and len(stored_embedding) == expected_dimension
+                ):
+                    embedding = stored_embedding
                 else:
-                    # 如果没有嵌入向量，生成一个
-                    logger.warning(f"文档 {doc['id']} 缺少嵌入向量，正在生成...")
-                    text_for_embedding = f"{doc['content']} {' '.join(doc.get('keywords', []))}"
-                    embedding = embed_input(text_for_embedding)
-                    
-                    # 更新数据库
-                    self.db.update_document(doc['id'], embedding=embedding)
-                    
-                    embeddings.append(embedding)
-                    self.document_ids.append(doc['id'])
+                    logger.warning(
+                        "文档 %s 的向量缺失或维度过期，正在重新生成...",
+                        doc["id"],
+                    )
+                    embedding = (
+                        probe_embedding
+                        if position == 0
+                        else embed_input(self._embedding_text(doc))
+                    )
+                    self.db.update_document(doc["id"], embedding=embedding)
+
+                embeddings.append(embedding)
+                document_ids.append(doc["id"])
 
             if embeddings:
                 embeddings_array = np.array(embeddings).astype('float32')
                 if faiss is not None:
                     # 创建FAISS索引
                     dimension = embeddings_array.shape[1]
-                    self.index = faiss.IndexFlatIP(dimension)  # 内积相似度
-                    self.index.add(embeddings_array)
+                    new_index = faiss.IndexFlatIP(dimension)  # 内积相似度
+                    new_index.add(embeddings_array)
                 else:
-                    self.index = embeddings_array
+                    new_index = embeddings_array
+                with self._index_lock:
+                    self.index = new_index
+                    self.document_ids = document_ids
+                    self._index_state = "ready"
+                    self._index_error = None
+                    self._indexed_document_count = len(document_ids)
                 logger.info(f"构建向量索引完成，包含 {len(embeddings)} 个向量")
             else:
                 logger.warning("没有有效的嵌入向量，无法构建索引")
+                with self._index_lock:
+                    self.index = None
+                    self.document_ids = []
+                    self._index_state = "empty"
+                    self._index_error = None
+                    self._indexed_document_count = 0
 
         except Exception as e:
+            self._record_index_failure(e)
             logger.error(f"构建向量索引失败: {e}")
             raise
 
-    async def search(self, query: str, top_k: int = 3, category: str = None) -> List[Dict]:
-        """搜索相关文档"""
-        if not self.initialized or self.index is None:
-            logger.warning("知识库服务未初始化或索引不可用")
-            return []
+    def ensure_initialized_sync(self) -> None:
+        """Initialize lazily for synchronous tool calls outside FastAPI startup."""
+        if self.initialized:
+            return
+        with self._initialization_lock:
+            if self.initialized:
+                return
+            asyncio.run(self.initialize())
 
+    async def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """搜索相关文档"""
+        return self.search_sync(query, top_k=top_k, category=category)
+
+    def search_sync(
+        self,
+        query: str,
+        top_k: int = 3,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """供同步 Tool Gateway 使用的向量检索入口。"""
         try:
-            # 生成查询的嵌入向量
+            with self._index_lock:
+                index = self.index
+                document_ids = list(self.document_ids)
+                state = self._index_state
+            if not self.initialized or index is None or not document_ids:
+                if state not in {"empty", "uninitialized"}:
+                    logger.warning("知识库索引当前不可用: %s", state)
+                return []
+
             query_embedding = embed_input(query)
-            query_array = np.array([query_embedding]).astype('float32')
-            
+            query_array = np.array([query_embedding]).astype("float32")
+            candidate_count = min(top_k * 2, len(document_ids))
             if faiss is not None:
-                scores, indices = self.index.search(query_array, min(top_k * 2, len(self.document_ids)))  # 多检索一些候选
+                scores, indices = index.search(query_array, candidate_count)
             else:
-                fallback_scores = np.dot(self.index, query_array[0])
-                fallback_indices = np.argsort(fallback_scores)[::-1][: min(top_k * 2, len(self.document_ids))]
+                fallback_scores = np.dot(index, query_array[0])
+                fallback_indices = np.argsort(fallback_scores)[::-1][:candidate_count]
                 scores = np.array([fallback_scores[fallback_indices]])
                 indices = np.array([fallback_indices])
-            
+
             results = []
             for score, idx in zip(scores[0], indices[0]):
-                if idx < len(self.document_ids):
-                    doc_id = self.document_ids[idx]
+                if float(score) < self.min_score:
+                    continue
+                if 0 <= idx < len(document_ids):
+                    doc_id = document_ids[idx]
                     doc = self.db.get_document(doc_id)
-                    
                     if doc:
-                        # 如果指定了分类过滤
-                        if category and doc.get('category') != category:
+                        if category and doc.get("category") != category:
                             continue
-                            
-                        doc['score'] = float(score)
-                        doc['rank'] = len(results) + 1
+                        doc["score"] = float(score)
+                        doc["rank"] = len(results) + 1
                         results.append(doc)
-                        
-                        # 达到所需数量就停止
                         if len(results) >= top_k:
                             break
-            
             return results
-            
+
         except Exception as e:
             logger.error(f"搜索知识库失败: {e}")
             return []
 
-    async def add_document(self, content: str, category: str, keywords: List[str] = None) -> bool:
+    def search_chunks_sync(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
+        """将 SQLite 检索结果转换为 Agent 的引用块协议。"""
+        return [
+            {
+                "source": "sqlite:knowledge_documents",
+                "chunk_id": f"knowledge:{document['id']}",
+                "score": document["score"],
+                "text_preview": " ".join(document["content"].split())[:240],
+            }
+            for document in self.search_sync(query, top_k=top_k)
+        ]
+
+    async def add_document(
+        self,
+        content: str,
+        category: str,
+        keywords: list[str] | None = None,
+    ) -> int | bool:
         """添加新文档"""
+        doc_id: int | None = None
         try:
             if keywords is None:
                 keywords = []
@@ -224,14 +322,27 @@ class KnowledgeService:
             await self._build_vector_index()
             
             logger.info(f"成功添加文档 {doc_id}: {content[:50]}...")
-            return True
+            return doc_id
             
         except Exception as e:
             logger.error(f"添加文档失败: {e}")
+            if doc_id is not None:
+                self._record_index_failure(e)
+                raise KnowledgeIndexSyncError(
+                    "知识已写入 SQLite，但向量索引同步失败。",
+                    persisted=True,
+                ) from e
             return False
 
-    async def update_document(self, doc_id: int, content: str = None, category: str = None, keywords: List[str] = None) -> bool:
+    async def update_document(
+        self,
+        doc_id: int,
+        content: str | None = None,
+        category: str | None = None,
+        keywords: list[str] | None = None,
+    ) -> bool:
         """更新文档"""
+        persisted = False
         try:
             # 如果更新了内容或关键词，需要重新生成嵌入向量
             embedding = None
@@ -250,7 +361,14 @@ class KnowledgeService:
                 embedding = embed_input(text_for_embedding)
             
             # 更新数据库
-            success = self.db.update_document(doc_id, content, category, keywords, embedding)
+            success = self.db.update_document(
+                doc_id,
+                content,
+                category,
+                keywords,
+                embedding,
+            )
+            persisted = success
             
             if success and embedding is not None:
                 # 重建索引
@@ -260,12 +378,20 @@ class KnowledgeService:
             
         except Exception as e:
             logger.error(f"更新文档失败: {e}")
+            if persisted:
+                self._record_index_failure(e)
+                raise KnowledgeIndexSyncError(
+                    "知识已更新到 SQLite，但向量索引同步失败。",
+                    persisted=True,
+                ) from e
             return False
 
     async def delete_document(self, doc_id: int, soft_delete: bool = True) -> bool:
         """删除文档"""
+        persisted = False
         try:
             success = self.db.delete_document(doc_id, soft_delete)
+            persisted = success
             
             if success:
                 # 重建索引
@@ -275,17 +401,53 @@ class KnowledgeService:
             
         except Exception as e:
             logger.error(f"删除文档失败: {e}")
+            if persisted:
+                self._record_index_failure(e)
+                raise KnowledgeIndexSyncError(
+                    "知识已从 SQLite 删除，但向量索引同步失败。",
+                    persisted=True,
+                ) from e
             return False
 
-    def get_all_documents(self, include_inactive: bool = False) -> List[Dict]:
+    async def rebuild_index(self) -> dict[str, Any]:
+        """从 SQLite 全量重建派生向量索引。"""
+        await self._build_vector_index()
+        self.initialized = True
+        return self.get_index_status()
+
+    def get_index_status(self) -> dict[str, Any]:
+        with self._index_lock:
+            return {
+                "state": self._index_state,
+                "document_count": self.db.get_documents_count(),
+                "indexed_document_count": self._indexed_document_count,
+                "last_error": self._index_error,
+            }
+
+    def _record_index_failure(self, error: Exception) -> None:
+        with self._index_lock:
+            self._index_state = "degraded"
+            self._index_error = str(error)
+
+    @staticmethod
+    def _embedding_text(document: dict[str, Any]) -> str:
+        return (
+            f"{document['content']} "
+            f"{' '.join(document.get('keywords') or [])}"
+        ).strip()
+
+    def get_all_documents(
+        self,
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
         """获取所有文档"""
         return self.db.get_all_documents(include_inactive)
 
-    def get_document(self, doc_id: int) -> Dict:
+    def get_document(self, doc_id: int) -> dict[str, Any] | None:
         """获取指定文档"""
         return self.db.get_document(doc_id)
 
-    def get_all_categories(self) -> List[str]:
+    def get_all_categories(self) -> list[str]:
         """获取所有分类"""
         return self.db.get_all_categories()
 
@@ -293,10 +455,24 @@ class KnowledgeService:
         """获取文档总数"""
         return self.db.get_documents_count()
 
-    def search_by_category(self, category: str) -> List[Dict]:
+    def search_by_category(self, category: str) -> list[dict[str, Any]]:
         """按分类搜索文档"""
         return self.db.search_documents_by_category(category)
 
-    def search_by_keywords(self, keywords: List[str]) -> List[Dict]:
+    def search_by_keywords(self, keywords: list[str]) -> list[dict[str, Any]]:
         """按关键词搜索文档"""
         return self.db.search_documents_by_keywords(keywords)
+
+
+_knowledge_service: KnowledgeService | None = None
+_knowledge_service_lock = Lock()
+
+
+def get_knowledge_service() -> KnowledgeService:
+    """返回管理 API、启动流程和 Agent 工具共享的进程级服务。"""
+    global _knowledge_service
+    if _knowledge_service is None:
+        with _knowledge_service_lock:
+            if _knowledge_service is None:
+                _knowledge_service = KnowledgeService()
+    return _knowledge_service

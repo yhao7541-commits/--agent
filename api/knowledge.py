@@ -4,6 +4,11 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from services.knowledge_service import (
+    KnowledgeIndexSyncError,
+    get_knowledge_service,
+)
+
 router = APIRouter(prefix="/api/knowledge", tags=["知识库管理"])
 
 
@@ -22,8 +27,7 @@ class SearchRequest(BaseModel):
 async def get_all_knowledge():
     """获取所有知识条目"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         entries = knowledge_service.get_all_documents()
@@ -39,7 +43,8 @@ async def get_all_knowledge():
             "documents": entries or [],
             "categories": categories or [],
             "total_count": len(entries) if entries else 0,
-            "status": "success"
+            "status": "success",
+            "index_status": knowledge_service.get_index_status(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取知识库失败: {str(e)}")
@@ -49,8 +54,7 @@ async def get_all_knowledge():
 async def get_knowledge(knowledge_id: int):
     """获取特定知识条目"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         entry = knowledge_service.get_document(knowledge_id)
@@ -70,21 +74,35 @@ async def get_knowledge(knowledge_id: int):
 async def add_knowledge(item: KnowledgeItem):
     """添加新的知识条目"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         # 将问答组合成文档内容
         content = f"问题: {item.question}\n答案: {item.answer}"
-        result = await knowledge_service.add_document(
+        document_id = await knowledge_service.add_document(
             content=content,
             category=item.category
         )
+        if not document_id:
+            raise HTTPException(status_code=500, detail="知识条目写入失败")
         return {
             "status": "success",
             "message": "知识条目添加成功",
-            "data": result
+            "data": document_id,
+            "document_id": document_id,
+            "index_status": knowledge_service.get_index_status(),
         }
+    except KnowledgeIndexSyncError as e:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": str(e),
+                "persisted": e.persisted,
+                "index_status": knowledge_service.get_index_status(),
+            },
+        ) from e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"添加知识条目失败: {str(e)}")
 
@@ -93,8 +111,7 @@ async def add_knowledge(item: KnowledgeItem):
 async def update_knowledge(knowledge_id: int, item: KnowledgeItem):
     """更新知识条目"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         # 将问答组合成文档内容
@@ -109,8 +126,18 @@ async def update_knowledge(knowledge_id: int, item: KnowledgeItem):
         return {
             "status": "success",
             "message": "知识条目更新成功",
-            "data": result
+            "data": result,
+            "index_status": knowledge_service.get_index_status(),
         }
+    except KnowledgeIndexSyncError as e:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": str(e),
+                "persisted": e.persisted,
+                "index_status": knowledge_service.get_index_status(),
+            },
+        ) from e
     except HTTPException:
         raise
     except Exception as e:
@@ -121,8 +148,7 @@ async def update_knowledge(knowledge_id: int, item: KnowledgeItem):
 async def delete_knowledge(knowledge_id: int):
     """删除知识条目"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         result = await knowledge_service.delete_document(knowledge_id)
@@ -130,8 +156,18 @@ async def delete_knowledge(knowledge_id: int):
             raise HTTPException(status_code=404, detail="知识条目不存在")
         return {
             "status": "success",
-            "message": "知识条目删除成功"
+            "message": "知识条目删除成功",
+            "index_status": knowledge_service.get_index_status(),
         }
+    except KnowledgeIndexSyncError as e:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": str(e),
+                "persisted": e.persisted,
+                "index_status": knowledge_service.get_index_status(),
+            },
+        ) from e
     except HTTPException:
         raise
     except Exception as e:
@@ -142,15 +178,36 @@ async def delete_knowledge(knowledge_id: int):
 async def search_knowledge(request: SearchRequest):
     """搜索知识库"""
     try:
-        from services.knowledge_service import KnowledgeService
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         if not knowledge_service.initialized:
             await knowledge_service.initialize()
         results = await knowledge_service.search(request.query)
         return {
             "status": "success",
             "data": results,
-            "count": len(results)
+            "count": len(results),
+            "index_status": knowledge_service.get_index_status(),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"搜索知识库失败: {str(e)}")
+
+
+@router.post("/reindex")
+async def rebuild_knowledge_index():
+    """从 SQLite 全量重建向量索引，用于恢复同步失败。"""
+    knowledge_service = get_knowledge_service()
+    try:
+        status = await knowledge_service.rebuild_index()
+        return {
+            "status": "success",
+            "message": "知识库索引重建成功",
+            "index_status": status,
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "知识库索引重建失败",
+                "index_status": knowledge_service.get_index_status(),
+            },
+        ) from e

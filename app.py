@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from services.knowledge_service import KnowledgeService
+from services.knowledge_service import get_knowledge_service
 from services.technician_service import TechnicianService
 from services.recommendation_service import RecommendationService
 from typing import List, Optional
@@ -40,7 +40,7 @@ async def initialize_system():
         
         # 初始化知识库服务
         logger.info("📚 初始化知识库服务...")
-        knowledge_service = KnowledgeService()
+        knowledge_service = get_knowledge_service()
         await knowledge_service.initialize()
         
         # 初始化技师服务

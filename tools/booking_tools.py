@@ -35,29 +35,22 @@ def check_schedule(arguments: BaseModel, context) -> dict:
 
 
 def find_available_staff(arguments: BaseModel, context) -> dict:
-    preferred_staff = getattr(arguments, "preferred_staff", None)
-    if preferred_staff == "李雷":
-        return {
-            "staff": [
-                {
-                    "id": "staff_002",
-                    "name": "张伟",
-                    "available": True,
-                    "specialties": [getattr(arguments, "service_type", "wellness service")],
-                }
-            ]
-        }
-    staff_name = preferred_staff or "张伟"
-    return {
-        "staff": [
-            {
-                "id": "staff_001",
-                "name": staff_name,
-                "available": True,
-                "specialties": [getattr(arguments, "service_type", "wellness service")],
-            }
-        ]
-    }
+    from services.technician_recommendation_service import (
+        RecommendationContext,
+        get_technician_recommendation_service,
+    )
+
+    recommendation_context = RecommendationContext(
+        user_id=context.user_id,
+        conversation_id=context.conversation_id,
+        service_type=getattr(arguments, "service_type", None),
+        date=getattr(arguments, "date", None),
+        time_window=getattr(arguments, "time_window", None),
+        preferred_staff=getattr(arguments, "preferred_staff", None),
+        gender_preference=getattr(arguments, "gender_preference", None),
+        pressure_preference=getattr(arguments, "pressure_preference", None),
+    )
+    return get_technician_recommendation_service().recommend(recommendation_context)
 
 
 def create_booking(arguments: BaseModel, context) -> dict:

@@ -9,11 +9,22 @@ Database Module
 """
 
 from .db_router import DatabaseRouter, TechnicianDBRouter, KnowledgeDBRouter
-from .repositories import TechnicianRepository, KnowledgeRepository, UserBehaviorRepository
+from .repositories import (
+    KnowledgeRepository,
+    RecommendationRepository,
+    TechnicianRepository,
+    UserBehaviorRepository,
+)
 from .base import SessionManager
 from .models import (
     Base, Technician, TechnicianSchedule, 
-    KnowledgeDocument, UserBehavior, UserPreference, UserRecommendation
+    KnowledgeDocument,
+    RecommendationCandidate,
+    RecommendationOutcome,
+    RecommendationRun,
+    UserBehavior,
+    UserPreference,
+    UserRecommendation,
 )
 
 __all__ = [
@@ -28,6 +39,7 @@ __all__ = [
     'TechnicianRepository',
     'KnowledgeRepository', 
     'UserBehaviorRepository',
+    'RecommendationRepository',
     
     # 基础设施
     'SessionManager',
@@ -39,5 +51,8 @@ __all__ = [
     'KnowledgeDocument',
     'UserBehavior',
     'UserPreference',
-    'UserRecommendation'
+    'UserRecommendation',
+    'RecommendationRun',
+    'RecommendationCandidate',
+    'RecommendationOutcome',
 ]

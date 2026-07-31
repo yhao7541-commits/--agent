@@ -202,7 +202,10 @@ def test_policy_question_records_rag_citations_in_trace():
     assert result["retrieved_knowledge"]
     assert rag_events
     assert rag_events[-1]["metadata"]["rag_used"] is True
-    assert rag_events[-1]["metadata"]["chunks"][0]["source"] == "booking_policy.md"
+    assert (
+        rag_events[-1]["metadata"]["chunks"][0]["source"]
+        == "sqlite:knowledge_documents"
+    )
 
 
 def test_confirmed_booking_does_not_trigger_rag():

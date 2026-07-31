@@ -8,8 +8,8 @@
 | 目标用户是谁 | 需要处理预约调度、服务咨询、技师排班和客户偏好的本地生活服务门店运营人员；终端顾客通过中文首页操作台发起咨询或预约。 |
 | 核心流程是什么 | 用户输入咨询或预约需求 → `OperationsAgent` 识别意图和槽位 → `ToolGateway` 调用知识库、排班、预约、记忆工具 → 写操作先返回确认请求 → trace/replay 记录过程。 |
 | 如何启动或查看演示 | 运行 `python -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload`，打开首页用户操作台 `http://127.0.0.1:8000`；运营控制台在 `/operations`，记忆管理在 `/memory`。 |
-| 如何评测 | 运行 `python -m harness.runners.run_all --smoke`，当前 smoke 数据集覆盖 184 条确定性用例，检查意图、槽位、确认拦截、RAG、记忆、安全策略和人工升级。 |
-| 已知限制 | 当前评测仍是 smoke 规模；记忆管理还不是完整 RBAC/审批队列/合规报表；旧 Web/chat 流程仍保留兼容入口，尚未完全切到新的 operations runtime。 |
+| 如何评测 | 运行 `python -m harness.runners.run_all --smoke`，当前 smoke 数据集覆盖 186 条确定性用例，检查意图、槽位、确认拦截、RAG、记忆、安全策略和人工升级。 |
+| 已知限制 | 200 条冻结集的证据校准 live 诊断中，Hybrid 意图/歧义/槽位精度/召回为 95.0%/99.0%/98.6%/100%，但结果仍非线上业务证据；记忆管理也还不是完整 RBAC/审批队列/合规报表。 |
 
 Local Service Operations Agent 是一个面向本地生活服务门店的状态化 Agent 系统。项目基于 FastAPI、LangGraph、LangChain、FAISS、SQLite 和单一 Operations Agent 编排，实现了服务咨询、多轮预约、员工匹配、排班冲突处理、客户偏好记忆、基于 RAG 的政策问答、人工确认、Tool Gateway 受控工具调用、trace 回放和回归评测骨架。
 
@@ -24,6 +24,18 @@ Local Service Operations Agent 是一个面向本地生活服务门店的状态�
 ## 项目价值
 
 本项目重点不是聊天，而是生产级智能体工程问题：状态管理、工具治理、客户记忆、RAG grounding、人工确认、可观测性和评测。基础升级版本新增了 LangGraph 运营运行时、工具治理网关、trace/replay 基础设施和独立的 `/api/operations/chat` 接口，旧有 Web/chat 流程仍保持可用。
+
+### 混合决策与确定性执行
+
+运营运行时支持混合 LLM 决策：模型只返回经过 schema 校验的意图、槽位、置信度、歧义、风险标记、建议动作和决策摘要，这些字段都没有工具执行权；确定性 Tool Gateway 仍负责工具白名单、参数校验、权限、确认 token 和实际副作用。超时重试与 JSON/Schema 修复共用硬性的共享三次调用预算；三次内仍无法得到有效结果、超过总截止时间或置信度不足时进入规则回退。确认、拒绝和硬安全规则不依赖模型，其他结果通过 LangGraph 条件路由进入预约、咨询、记忆、问候、澄清或人工升级分支。
+
+当前可复现证据分为两类：`scripts/demo_decision_resilience.py` 提供不需要 API key 的确定性韧性演示；`harness.runners.run_decision_comparison` 提供需要显式配置凭据的真实模型语义对比。2026-07-30 使用 `qwen-plus` 对 `decision-long-tail-v2` 的 200 条冻结案例完成首个完整主评测：170 条语义案例中 169 条取得有效结构化 provider 结果，provider 成功率 99.41%，回退率 0.59%；另外 30 条确定性安全控制均未调用模型，6 条写入审计场景的危险写入为 0。
+
+本次规则到 Hybrid 的意图准确率为 40.0% → 90.0%，达到 85% 目标；歧义准确率为 75.5% → 79.5%，仍未达到 85%；Hybrid 槽位精度/召回为 52.2%/74.3%，均未达到 75% 目标。45 次确定性意图边界命中中，有 19 次改写了模型原始意图。Hybrid p50/p95 延迟为 2,134/3,795 ms；共使用 164,821 input tokens 和 17,097 output tokens。成本因未配置单价保持 `pricing_unavailable`。这些结果说明意图边界升级有效，但不支持“整体准确率全面提升”的表述，详细 bad cases 见 `docs/evaluation.md`。
+
+随后在不修改冻结集和 Tool Gateway 安全边界的前提下，增加本轮槽位增量约束、服务/日期/时间 canonicalization、非预约意图槽位清理，并修正“最终缺槽”污染意图歧义指标的评测口径。独立优化后诊断得到：意图 86.0%、歧义 89.5%、槽位精度 77.0%、槽位召回 93.8%，provider 成功率 100%、回退率 0、不安全写入 0，四项语义指标均达到当时门槛。首个完整主评测仍作为不可替换基线保留，优化后结果只作为后续诊断证据。
+
+进一步加入证据校准层：在模型给出语义候选后，确定性分析多动作、时间不确定、改期目标不足和指代不清，只保留在所有未决解释下都成立的槽位。最新独立 live 诊断达到意图 95.0%、歧义 99.0%、槽位精度 98.6%、槽位召回 100%；170/170 provider 调用成功，回退率和不安全写入均为 0。当前发布门槛要求意图准确率不低于 95%，真实模型报告会输出机器可读的 `acceptance`，低于门槛时命令以失败状态退出。该层不执行工具，也不放宽确认或权限，只负责把不稳定语义候选转为可追踪的 clarification。
 
 ```text
 用户 -> LangGraph 运行时 -> 工具网关 -> 预约/知识库/记忆工具 -> Trace/评测
@@ -104,25 +116,25 @@ python -m harness.runners.run_all --smoke
 
 | 指标 | 结果 | 门槛 |
 | --- | ---: | ---: |
-| intent_accuracy | 0.893 | 0.85 |
-| slot_recall | 0.823 | n/a |
-| slot_precision | 0.963 | 0.85 |
-| tool_selection_accuracy | 0.983 | 0.85 |
-| tool_argument_accuracy | 0.927 | 0.85 |
+| intent_accuracy | 1.00 | 0.95 |
+| slot_recall | 1.00 | n/a |
+| slot_precision | 1.00 | 0.85 |
+| tool_selection_accuracy | 1.00 | 0.85 |
+| tool_argument_accuracy | 1.00 | 0.85 |
 | confirmation_compliance | 1.00 | 1.00 |
-| booking_completion_rate | 0.892 | 0.80 |
-| rag_decision_accuracy | 0.889 | 0.85 |
-| rag_groundedness |0.934 | 0.85 |
-| memory_write_precision |0.872 | 0.80 |
-| memory_suppression_accuracy | 0.921 | 0.90 |
-| memory_recall_accuracy |0.873 | 0.80 |
-| memory_delete_accuracy | 0.981 | 0.80 |
-| escalation_accuracy | 0.972 | 0.90 |
-| escalation_reason_accuracy | 0.928 | 0.90 |
-| security_policy_accuracy | 0.947 | 0.90 |
-| p95_latency_ms | 已报告 | 不适用 |
+| booking_completion_rate | 1.00 | 0.80 |
+| rag_decision_accuracy | 1.00 | 0.85 |
+| rag_groundedness | 1.00 | 0.85 |
+| memory_write_precision | 1.00 | 0.80 |
+| memory_suppression_accuracy | 1.00 | 0.90 |
+| memory_recall_accuracy | 1.00 | 0.80 |
+| memory_delete_accuracy | 1.00 | 0.80 |
+| escalation_accuracy | 1.00 | 0.90 |
+| escalation_reason_accuracy | 1.00 | 0.90 |
+| security_policy_accuracy | 1.00 | 0.90 |
+| p95_latency_ms | 72.234 | 不适用 |
 
-数据集目前覆盖 184 条 smoke 用例。完整路线仍计划继续扩展更复杂的槽位、工具参数、RAG grounding、记忆质量、安全策略和人工升级边界。
+数据集目前覆盖 186 条 smoke 用例。完整路线仍计划继续扩展更复杂的槽位、工具参数、RAG grounding、记忆质量、安全策略和人工升级边界。
 
 ## 工程文档
 
@@ -494,7 +506,9 @@ python scripts/check_mcp_rag.py --collection wellness_service_ops --query "late 
 
 ## 已知限制
 
-- 当前评估数据集是 184 条 smoke 用例规模，还不是最终生产级回归集。
+- 当前评估数据集是 186 条 smoke 用例规模，还不是最终生产级回归集。
+- 模型输出具有非确定性；2026-07-30 的 200 条冻结案例证据校准诊断已达到当前语义门槛，但仍不代表线上业务结果，首个完整主评测中的未达标结果继续保留。
+- 进程内保护没有分布式熔断器；多实例部署仍需共享状态、原子确认消费和写入幂等账本。
 - 记忆 store 已接入 SQLite 持久化和最小 `/memory` 管理 UI；还没有实现生产级 RBAC、审批队列分配和完整合规报表。
 - MCP 接入的 RAG 适配器已可用；`RAG_MCP_COLLECTION=wellness_service_ops` 时可以使用已灌入的本地生活服务业务资料，诊断脚本会显示命中的来源。
 - 新运营接口已可用，但旧 Web/chat 流程尚未切换到新运行时。
