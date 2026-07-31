@@ -38,3 +38,11 @@ def test_mobile_home_does_not_focus_composer_on_initial_load():
 
     assert "window.matchMedia('(min-width: 921px)').matches" in template
     assert "userInput.focus({preventScroll: true})" in template
+
+
+def test_visible_templates_end_at_one_html_closing_tag():
+    for name in TEMPLATE_NAMES:
+        template = (TEMPLATE_DIR / name).read_text(encoding="utf-8")
+
+        assert template.count("</html>") == 1
+        assert template.rstrip().endswith("</html>")
