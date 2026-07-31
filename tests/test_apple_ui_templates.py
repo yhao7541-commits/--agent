@@ -46,3 +46,20 @@ def test_visible_templates_end_at_one_html_closing_tag():
 
         assert template.count("</html>") == 1
         assert template.rstrip().endswith("</html>")
+
+
+def test_user_behavior_page_uses_same_origin_api_paths():
+    template = (TEMPLATE_DIR / "user_behavior_analysis.html").read_text(
+        encoding="utf-8"
+    )
+
+    assert "http://127.0.0.1:8000/api/user-behavior" not in template
+    assert "const apiUrl = '/api/user-behavior/analysis'" in template
+    assert "fetch('/api/user-behavior/send-reminder'" in template
+
+
+def test_user_behavior_analysis_copy_is_readable_on_light_surface():
+    stylesheet = APPLE_UI_PATH.read_text(encoding="utf-8")
+
+    assert ".analysis-card > p" in stylesheet
+    assert "color: var(--apple-secondary) !important;" in stylesheet

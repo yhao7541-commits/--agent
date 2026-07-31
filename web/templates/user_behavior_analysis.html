@@ -362,8 +362,8 @@
             try {
                 console.log('开始加载用户分析数据...');
                 
-                // 使用与服务器一致的地址和端口
-                const apiUrl = 'http://127.0.0.1:8000/api/user-behavior/analysis';
+                // 使用同源相对路径，自动适配当前主机和端口
+                const apiUrl = '/api/user-behavior/analysis';
                 console.log('调用API:', apiUrl);
                 
                 const response = await fetch(apiUrl, {
@@ -439,7 +439,7 @@
                 button.disabled = true;
                 button.classList.add('loading');
                 
-                const response = await fetch('http://127.0.0.1:8000/api/user-behavior/send-reminder', {
+                const response = await fetch('/api/user-behavior/send-reminder', {
                     method: 'POST',
                     headers: {
                         'Accept': 'application/json',

@@ -660,6 +660,11 @@ tbody tr:hover {
     box-shadow: none !important;
 }
 
+.analysis-card > p {
+    color: var(--apple-secondary) !important;
+    opacity: 1 !important;
+}
+
 .stat-card:hover,
 .analysis-card:hover {
     transform: none !important;
