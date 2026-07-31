@@ -31,14 +31,18 @@ class CheckScheduleOutput(BaseModel):
 
 
 class FindAvailableStaffInput(BaseModel):
-    service_type: str
-    date: str
-    time_window: str
+    service_type: str | None = None
+    date: str | None = None
+    time_window: str | None = None
     preferred_staff: str | None = None
+    gender_preference: str | None = None
+    pressure_preference: str | None = None
 
 
 class FindAvailableStaffOutput(BaseModel):
     staff: list[dict[str, Any]]
+    recommendation_run_id: str
+    strategy_version: str
 
 
 class CreateBookingInput(BaseModel):

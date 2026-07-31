@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-from api.operations import router
+from api.operations import _extract_recommendation, router
 from observability.trace_store import JsonlTraceStore
 from tools.customer_tools import reset_customer_memory_store
 from tools.customer_tools import get_customer_memory_store
@@ -14,6 +14,30 @@ def make_client():
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)
+
+
+def test_extract_recommendation_exposes_ranked_tool_payload():
+    recommendation = _extract_recommendation(
+        {
+            "tool_results": [
+                {
+                    "tool_name": "find_available_staff",
+                    "success": True,
+                    "output": {
+                        "recommendation_run_id": "run_001",
+                        "strategy_version": "technician-recommendation-v1",
+                        "staff": [{"technician_id": 1, "rank": 1}],
+                    },
+                }
+            ]
+        }
+    )
+
+    assert recommendation == {
+        "recommendation_run_id": "run_001",
+        "strategy_version": "technician-recommendation-v1",
+        "staff": [{"technician_id": 1, "rank": 1}],
+    }
 
 
 def test_operations_chat_returns_trace_id():
@@ -401,7 +425,10 @@ def test_operations_chat_returns_rag_citation_metadata_for_policy_question():
     body = response.json()
     assert body["rag_used"] is True
     assert body["rag_citations"]["rag_used"] is True
-    assert body["rag_citations"]["chunks"][0]["source"] == "booking_policy.md"
+    assert (
+        body["rag_citations"]["chunks"][0]["source"]
+        == "sqlite:knowledge_documents"
+    )
 
 
 def test_operations_chat_exposes_memory_proposal_confirmation():

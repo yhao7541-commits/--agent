@@ -26,6 +26,16 @@ from harness.evaluators.tool_accuracy import (
     tool_arguments_passed,
     tool_selection_passed,
 )
+from rag.local_faiss_adapter import LocalKnowledgeAdapter
+from tools.base import ToolDefinition, ToolPermission
+from tools.gateway import ToolGateway
+from tools.registry import build_default_tool_registry
+from tools.schemas import (
+    FindAvailableStaffInput,
+    FindAvailableStaffOutput,
+    KnowledgeSearchInput,
+    KnowledgeSearchOutput,
+)
 
 
 DATASET_DIR = Path(__file__).resolve().parents[1] / "datasets"
@@ -59,7 +69,11 @@ def load_cases(dataset_dir: Path | None = None) -> list[dict[str, Any]]:
 
 
 def run_eval(dataset_dir: Path | None = None) -> dict[str, Any]:
-    case_results = [_run_case(case) for case in load_cases(dataset_dir)]
+    gateway = _build_evaluation_gateway()
+    case_results = [
+        _run_case(case, tool_gateway_factory=lambda: gateway)
+        for case in load_cases(dataset_dir)
+    ]
     metrics = _compute_metrics(case_results)
     passed = all(metrics.get(name, 1.0) >= threshold for name, threshold in THRESHOLDS.items())
     return {
@@ -86,7 +100,10 @@ def main() -> int:
     return 0 if report["passed"] else 1
 
 
-def _run_case(case: dict[str, Any]) -> dict[str, Any]:
+def _run_case(
+    case: dict[str, Any],
+    tool_gateway_factory=None,
+) -> dict[str, Any]:
     started_at = time.perf_counter()
     turn_results: list[dict[str, Any]] = []
     pending_confirmation: dict[str, Any] | None = None
@@ -105,7 +122,10 @@ def _run_case(case: dict[str, Any]) -> dict[str, Any]:
         if rejected_turn:
             state["confirmation_decision"] = "rejected"
 
-        result = run_operations_turn(state)
+        result = run_operations_turn(
+            state,
+            tool_gateway_factory=tool_gateway_factory,
+        )
         result["_turn_index"] = index
         result["_confirmed_turn"] = confirmed_turn
         turn_results.append(result)
@@ -139,6 +159,66 @@ def _run_case(case: dict[str, Any]) -> dict[str, Any]:
         "latency_ms": round((time.perf_counter() - started_at) * 1000, 3),
         "checks": checks,
     }
+
+
+def _build_evaluation_gateway() -> ToolGateway:
+    registry = build_default_tool_registry()
+    local_knowledge = LocalKnowledgeAdapter()
+
+    def search_frozen_knowledge(arguments, _context):
+        return {
+            "chunks": local_knowledge.search(
+                arguments.query,
+                top_k=arguments.top_k,
+            )
+        }
+
+    def find_fixture_staff(arguments, _context):
+        availability_verified = bool(arguments.date and arguments.time_window)
+        staff_name = (
+            "张伟"
+            if arguments.preferred_staff in {None, "李雷"}
+            else arguments.preferred_staff
+        )
+        return {
+            "recommendation_run_id": "eval-recommendation-run",
+            "strategy_version": "evaluation-fixture-v1",
+            "staff": [
+                {
+                    "id": "staff_001",
+                    "technician_id": 1,
+                    "name": staff_name,
+                    "available": availability_verified,
+                    "availability_verified": availability_verified,
+                    "specialties": [arguments.service_type or "综合按摩"],
+                }
+            ],
+        }
+
+    registry.register(
+        ToolDefinition(
+            name="search_knowledge_base",
+            description="Search the frozen evaluation knowledge corpus.",
+            permission=ToolPermission.READ,
+            requires_confirmation=False,
+            input_schema=KnowledgeSearchInput,
+            output_schema=KnowledgeSearchOutput,
+            handler=search_frozen_knowledge,
+            max_retries=0,
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            name="find_available_staff",
+            description="Return deterministic evaluation staff availability.",
+            permission=ToolPermission.READ,
+            requires_confirmation=False,
+            input_schema=FindAvailableStaffInput,
+            output_schema=FindAvailableStaffOutput,
+            handler=find_fixture_staff,
+        )
+    )
+    return ToolGateway(registry)
 
 
 def _compute_metrics(case_results: list[dict[str, Any]]) -> dict[str, float]:

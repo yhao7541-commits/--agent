@@ -736,6 +736,49 @@ def test_hybrid_nonbooking_decision_drops_booking_slot_candidates():
 
 
 @pytest.mark.parametrize(
+    ("message", "expected_service", "expected_time"),
+    [
+        ("推荐一位技师", None, None),
+        ("帮我推荐一个适合肩颈放松的技师", "肩颈放松", None),
+        ("推荐一位擅长月桂舒缓手法且适合轻柔力度的技师", None, None),
+        ("今天下午三点推荐哪位技师？", None, "15:00"),
+    ],
+)
+def test_staff_recommendation_overrides_model_clarification_and_returns_staff(
+    message: str,
+    expected_service: str | None,
+    expected_time: str | None,
+):
+    engine = CountingDecisionEngine(
+        _decision(
+            "clarification",
+            confidence=0.95,
+            ambiguities=["request_type"],
+            suggested_action="ask_user",
+        )
+    )
+
+    result = run_operations_turn(
+        {"conversation_id": "conv-staff-recommendation", "message": message},
+        decision_engine=engine,
+    )
+
+    assert result["intent"] == "consultation"
+    assert result["ambiguities"] == []
+    assert _tool_names(result) == [
+        "find_available_staff",
+        "search_knowledge_base",
+    ]
+    arguments = result["tool_plan"][0]["arguments"]
+    assert arguments.get("service_type") == expected_service
+    assert arguments.get("time_window") == expected_time
+    assert "张伟" in result["reply"]
+    assert "推荐" in result["reply"]
+    assert result["confirmation_required"] is False
+    assert all(item["tool_name"] != "create_booking" for item in result["tool_plan"])
+
+
+@pytest.mark.parametrize(
     ("message", "accepted_slots", "model_slots", "expected_slots"),
     [
         (

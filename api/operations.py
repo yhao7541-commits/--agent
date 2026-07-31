@@ -95,6 +95,7 @@ class OperationsChatResponse(BaseModel):
     rag_used: bool = False
     rag_citations: dict[str, Any] = Field(default_factory=dict)
     escalated: bool = False
+    recommendation: dict[str, Any] | None = None
     decision: OperationsDecisionResponse
 
 
@@ -127,6 +128,7 @@ async def chat(request: OperationsChatRequest) -> OperationsChatResponse:
         rag_used=result.get("rag_used", False),
         rag_citations=result.get("rag_citations", {}),
         escalated=result.get("escalated", False),
+        recommendation=_extract_recommendation(result),
         decision=_build_decision_response(result),
     )
 
@@ -164,6 +166,21 @@ def _persist_trace_events(result: dict[str, Any]) -> None:
             store.append(TraceEvent.model_validate(event_data))
     except Exception:
         return
+
+
+def _extract_recommendation(result: dict[str, Any]) -> dict[str, Any] | None:
+    for tool_result in result.get("tool_results", []):
+        if (
+            tool_result.get("tool_name") == "find_available_staff"
+            and tool_result.get("success")
+        ):
+            output = tool_result.get("output", {})
+            return {
+                "recommendation_run_id": output.get("recommendation_run_id"),
+                "strategy_version": output.get("strategy_version"),
+                "staff": output.get("staff", []),
+            }
+    return None
 
 
 def _build_decision_response(result: dict[str, Any]) -> OperationsDecisionResponse:

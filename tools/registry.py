@@ -160,6 +160,8 @@ def build_default_tool_registry() -> ToolRegistry:
             input_schema=KnowledgeSearchInput,
             output_schema=KnowledgeSearchOutput,
             handler=search_knowledge_base,
+            timeout_seconds=60.0,
+            max_retries=0,
         )
     )
     registry.register(

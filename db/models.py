@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, JSON
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
@@ -69,3 +69,60 @@ class UserRecommendation(Base):
     created_at = Column(DateTime, default=utc_now)
     sent_at = Column(DateTime, nullable=True)
     technician = relationship("Technician")
+
+
+class RecommendationRun(Base):
+    __tablename__ = "recommendation_runs"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, nullable=False, index=True)
+    conversation_id = Column(String, nullable=False, index=True)
+    request_context = Column(JSON, nullable=False)
+    strategy_version = Column(String, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    candidates = relationship(
+        "RecommendationCandidate",
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="RecommendationCandidate.rank",
+    )
+    outcome = relationship(
+        "RecommendationOutcome",
+        back_populates="run",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+
+
+class RecommendationCandidate(Base):
+    __tablename__ = "recommendation_candidates"
+
+    id = Column(Integer, primary_key=True)
+    run_id = Column(String, ForeignKey("recommendation_runs.id"), nullable=False, index=True)
+    technician_id = Column(Integer, ForeignKey("technicians.id"), nullable=False)
+    rank = Column(Integer, nullable=False)
+    score = Column(Float, nullable=False)
+    reasons = Column(JSON, nullable=False)
+    reason_codes = Column(JSON, nullable=False)
+    feature_snapshot = Column(JSON, nullable=False)
+    availability_snapshot = Column(JSON, nullable=False)
+    run = relationship("RecommendationRun", back_populates="candidates")
+    technician = relationship("Technician")
+
+
+class RecommendationOutcome(Base):
+    __tablename__ = "recommendation_outcomes"
+
+    id = Column(Integer, primary_key=True)
+    run_id = Column(
+        String,
+        ForeignKey("recommendation_runs.id"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    selected_technician_id = Column(Integer, ForeignKey("technicians.id"), nullable=True)
+    outcome_type = Column(String, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    run = relationship("RecommendationRun", back_populates="outcome")
+    selected_technician = relationship("Technician")

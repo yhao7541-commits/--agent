@@ -20,6 +20,7 @@ from .task import router as task_router
 from .knowledge import router as knowledge_router
 from .memory import router as memory_router
 from .operations import router as operations_router
+from .recommendation import router as recommendation_router
 from .technician import router as technician_router
 from .user_behavior_analysis import router as user_behavior_analysis_router
 from .user_behavior_analysis import router_underscore as user_behavior_analysis_underscore_router
@@ -31,6 +32,7 @@ api_routers = [
     task_router,
     memory_router,
     operations_router,
+    recommendation_router,
     knowledge_router,
     technician_router,
     user_behavior_analysis_router,

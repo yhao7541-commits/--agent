@@ -50,6 +50,11 @@ from .state import OperationsAgentState
 
 BOOKING_KEYWORDS = ("约", "预约", "改约", "取消", "安排")
 CONSULTATION_KEYWORDS = ("迟到", "价格", "多少钱", "政策", "服务", "项目", "适合", "注意", "员工", "技师", "手法")
+STAFF_RECOMMENDATION_PATTERN = re.compile(
+    r"(?:(?:推荐|介绍).{0,24}(?:技师|师傅|员工)|"
+    r"(?:哪位|哪个|谁).{0,8}(?:技师|师傅|员工)|"
+    r"(?:技师|师傅|员工).{0,8}(?:推荐|合适|哪个好))"
+)
 MEDICAL_ESCALATION_KEYWORDS = (
     "受伤",
     "很疼",
@@ -341,6 +346,7 @@ def decide_request(
             result = engine.decide(prompt)
 
         result = _apply_boundary_resolution(result, boundary)
+        result = _normalize_staff_recommendation_decision(result, state)
         result = _normalize_hybrid_decision_slots(result, state)
 
     return _apply_decision_result(state, result)
@@ -714,13 +720,45 @@ def plan_tool_calls(state: OperationsAgentState) -> OperationsAgentState:
             }
         )
     elif intent == "consultation":
-        plan.append(
-            {
-                "tool_name": "search_knowledge_base",
-                "arguments": {"query": state.get("message", ""), "top_k": 3},
-                "permission": "read",
+        if _is_staff_recommendation(state.get("message", "")):
+            recommendation_slots = _extract_user_booking_slots(
+                state.get("message", "")
+            )
+            arguments = {
+                field: recommendation_slots[field]
+                for field in (
+                    "service_type",
+                    "date",
+                    "time_window",
+                    "preferred_staff",
+                )
+                if recommendation_slots.get(field)
             }
-        )
+            arguments.update(
+                _extract_recommendation_preferences(state.get("message", ""))
+            )
+            plan.append(
+                {
+                    "tool_name": "find_available_staff",
+                    "arguments": arguments,
+                    "permission": "read",
+                }
+            )
+            plan.append(
+                {
+                    "tool_name": "search_knowledge_base",
+                    "arguments": {"query": state.get("message", ""), "top_k": 1},
+                    "permission": "read",
+                }
+            )
+        else:
+            plan.append(
+                {
+                    "tool_name": "search_knowledge_base",
+                    "arguments": {"query": state.get("message", ""), "top_k": 3},
+                    "permission": "read",
+                }
+            )
     elif intent == "booking" and not state.get("missing_slots"):
         slots = state.get("booking_slots", {})
         plan.append(
@@ -925,10 +963,12 @@ def generate_response(state: OperationsAgentState) -> OperationsAgentState:
     elif state.get("confirmation_required"):
         state["reply"] = _confirmation_reply(state)
     elif state.get("intent") == "consultation":
-        if state.get("rag_used") and not state.get("retrieved_knowledge"):
+        if _is_staff_recommendation(state.get("message", "")):
+            state["reply"] = _staff_recommendation_reply(state)
+        elif state.get("rag_used") and not state.get("retrieved_knowledge"):
             state["reply"] = "当前知识库信息不足，无法可靠回答这个问题；请由工作人员进一步确认。"
         else:
-            state["reply"] = "根据服务政策，相关问题需要以门店知识库为准；我已检索到可参考的服务说明。"
+            state["reply"] = _grounded_consultation_reply(state)
     elif _successful_tool_result(state, "create_booking"):
         booking_result = _successful_tool_result(state, "create_booking")
         state["reply"] = f"预约已创建，预约编号：{booking_result['output']['booking_id']}。"
@@ -1136,6 +1176,33 @@ def _apply_boundary_resolution(
         }
     )
     return result.model_copy(update={"decision": decision, "metadata": metadata})
+
+
+def _normalize_staff_recommendation_decision(
+    result: DecisionEngineResult,
+    state: OperationsAgentState,
+) -> DecisionEngineResult:
+    decision = result.decision
+    if (
+        not _is_staff_recommendation(state.get("message", ""))
+        or decision.risk_flags
+        or decision.intent not in {"consultation", "clarification", "unknown"}
+    ):
+        return result
+    normalized = decision.model_copy(
+        update={
+            "intent": "consultation",
+            "confidence": max(decision.confidence, 0.9),
+            "ambiguities": [],
+            "suggested_action": "recommend_available_staff",
+            "decision_summary": "Recommend staff using the read-only availability tool.",
+        }
+    )
+    return result.model_copy(update={"decision": normalized})
+
+
+def _is_staff_recommendation(message: str) -> bool:
+    return bool(STAFF_RECOMMENDATION_PATTERN.search(message))
 
 
 _NON_BOOKING_SLOT_INTENTS = {
@@ -2085,6 +2152,83 @@ def _successful_tool_result(state: OperationsAgentState, tool_name: str) -> dict
         if result.get("tool_name") == tool_name and result.get("success"):
             return result
     return None
+
+
+def _staff_recommendation_reply(state: OperationsAgentState) -> str:
+    result = _successful_tool_result(state, "find_available_staff")
+    staff = result.get("output", {}).get("staff", []) if result else []
+    if not staff:
+        return "暂时没有查询到合适的技师，请告诉我偏好的服务项目，我再帮您筛选。"
+
+    lines = []
+    for index, recommendation in enumerate(staff[:3], start=1):
+        name = recommendation.get("name", "该技师")
+        score = recommendation.get("score")
+        score_text = (
+            f"（匹配分 {score:.2f}）" if isinstance(score, (int, float)) else ""
+        )
+        reasons = "、".join(recommendation.get("reasons", []))
+        reason_text = f"：{reasons}" if reasons else ""
+        lines.append(f"{index}. {name}{score_text}{reason_text}")
+    knowledge_note = _top_knowledge_answer(state)
+    knowledge_suffix = f" 门店知识库补充：{knowledge_note}" if knowledge_note else ""
+    availability_verified = all(
+        recommendation.get("availability_verified") is True
+        for recommendation in staff[:3]
+    )
+    recommendations_text = "\n".join(lines)
+    fully_matched = any(
+        recommendation.get("meets_all_preferences") is True
+        for recommendation in staff[:3]
+    )
+    match_prefix = (
+        "按匹配度推荐以下技师"
+        if fully_matched
+        else "暂未找到同时满足全部偏好的技师，以下是最接近的选择"
+    )
+    if availability_verified:
+        return (
+            f"{match_prefix}，均已核验您给出的日期和时段可约：\n"
+            f"{recommendations_text}"
+            f"{knowledge_suffix} 需要我继续为您安排预约吗？"
+        )
+    return (
+        f"{match_prefix}：\n{recommendations_text}。{knowledge_suffix} "
+        "如需确认是否可约，请再告诉我日期和时间。"
+    )
+
+
+def _extract_recommendation_preferences(message: str) -> dict[str, str]:
+    preferences = {}
+    if re.search(r"(?:女技师|女师傅|女性技师|女生技师)", message):
+        preferences["gender_preference"] = "女"
+    elif re.search(r"(?:男技师|男师傅|男性技师|男生技师)", message):
+        preferences["gender_preference"] = "男"
+
+    if re.search(r"(?:重手法|大力|力气大|深层)", message):
+        preferences["pressure_preference"] = "strong"
+    elif re.search(r"(?:轻柔|舒缓|轻一点|温柔)", message):
+        preferences["pressure_preference"] = "gentle"
+    elif re.search(r"(?:适中|中等力度)", message):
+        preferences["pressure_preference"] = "medium"
+    return preferences
+
+
+def _grounded_consultation_reply(state: OperationsAgentState) -> str:
+    answer = _top_knowledge_answer(state)
+    if not answer:
+        return "当前知识库信息不足，无法可靠回答这个问题；请由工作人员进一步确认。"
+    return f"根据门店知识库：{answer}"
+
+
+def _top_knowledge_answer(state: OperationsAgentState) -> str:
+    knowledge = state.get("retrieved_knowledge", [])
+    if not knowledge:
+        return ""
+    preview = " ".join(str(knowledge[0].get("text_preview", "")).split())
+    if "答案:" in preview:
+        preview = preview.split("答案:", 1)[1].strip()
+    return preview
 
 
 def _booking_tool_failures(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
